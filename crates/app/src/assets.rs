@@ -6,6 +6,7 @@ gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
         ArchiveRestore,
+        ArrowUpDown,
         CloudOff,
         CreditCard,
         Dices,

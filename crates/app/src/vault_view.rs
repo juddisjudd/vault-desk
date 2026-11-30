@@ -201,7 +201,7 @@ impl VaultView {
             "export" => {
                 self.open_settings(window, cx);
                 if let Some(page) = &self.settings {
-                    page.update(cx, |p, cx| p.set_export_ui(crate::settings::ExportUi::Open, window, cx));
+                    page.update(cx, |p, cx| p.demo_transfer(window, cx));
                 }
             }
             "generator" => self.open_generator(window, cx),
@@ -1859,12 +1859,12 @@ impl Render for VaultView {
                 cx.listener(|this, _: &FocusSearch, window, cx| this.search.update(cx, |s, cx| s.focus(window, cx))),
             )
             .on_action(cx.listener(Self::new_item))
-            .on_action(cx.listener(Self::sync_now))
-            .child(self.render_sidebar(cx));
+            .on_action(cx.listener(Self::sync_now));
 
         if let Some(page) = self.settings.clone() {
             return root.child(div().flex_1().h_full().min_w_0().child(page));
         }
+        let root = root.child(self.render_sidebar(cx));
 
         let detail: AnyElement = if let Some(editor) = &self.editor {
             editor.clone().into_any_element()

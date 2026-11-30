@@ -81,6 +81,7 @@ pub struct SettingsPage {
     import_ui: ImportUi,
     import_password: Entity<InputState>,
     updater: Entity<Updater>,
+    section: Section,
     _fetch: Task<()>,
     _updater_sub: Subscription,
 }
@@ -149,6 +150,7 @@ impl SettingsPage {
             import_ui: ImportUi::Idle,
             import_password,
             updater,
+            section: Section::all()[0],
             _fetch: fetch,
             _updater_sub: updater_sub,
         }
@@ -607,44 +609,96 @@ fn row(
         .into_any_element()
 }
 
-fn section(title: &'static str, rows: Vec<AnyElement>, cx: &App) -> AnyElement {
+fn card(rows: Vec<AnyElement>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let mut card = v_flex().rounded(theme.radius_lg).bg(theme.popover);
     for (i, r) in rows.into_iter().enumerate() {
         card = card.child(div().when(i > 0, |d| d.border_t_1().border_color(theme.background)).child(r));
     }
-    v_flex()
-        .gap_2()
-        .child(div().px_1().text_sm().font_semibold().text_color(theme.muted_foreground).child(title))
-        .child(card)
-        .into_any_element()
+    card.into_any_element()
 }
 
-impl Render for SettingsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let settings = state::settings(cx).clone();
-        let mut sections = Vec::new();
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    General,
+    Security,
+    Appearance,
+    Transfer,
+    Connection,
+    Account,
+    About,
+}
 
+impl Section {
+    fn all() -> Vec<Section> {
+        let mut all = Vec::new();
         if platform::TRAY_SUPPORTED {
-            let tray = Self::toggle("tray-icon", settings.tray_icon, false, cx, |_, v, _, cx| {
-                state::update_settings(cx, |s| s.tray_icon = v)
-            });
-            let close =
-                Self::toggle("close-to-tray", settings.close_to_tray, !settings.tray_icon, cx, |_, v, _, cx| {
-                    state::update_settings(cx, |s| s.close_to_tray = v)
+            all.push(Section::General);
+        }
+        all.extend([
+            Section::Security,
+            Section::Appearance,
+            Section::Transfer,
+            Section::Connection,
+            Section::Account,
+            Section::About,
+        ]);
+        all
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Section::General => "General",
+            Section::Security => "Security",
+            Section::Appearance => "Appearance",
+            Section::Transfer => "Import & export",
+            Section::Connection => "Connection",
+            Section::Account => "Account",
+            Section::About => "About",
+        }
+    }
+
+    fn icon(self) -> Ico {
+        match self {
+            Section::General => Ico::Settings,
+            Section::Security => Ico::ShieldCheck,
+            Section::Appearance => Ico::Palette,
+            Section::Transfer => Ico::ArrowUpDown,
+            Section::Connection => Ico::Server,
+            Section::Account => Ico::User,
+            Section::About => Ico::Info,
+        }
+    }
+}
+
+impl SettingsPage {
+    #[cfg(debug_assertions)]
+    pub fn demo_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.section = Section::Transfer;
+        self.set_export_ui(ExportUi::Open, window, cx);
+    }
+
+    fn section_rows(&mut self, section: Section, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let settings = state::settings(cx).clone();
+        match section {
+            Section::General => {
+                let tray = Self::toggle("tray-icon", settings.tray_icon, false, cx, |_, v, _, cx| {
+                    state::update_settings(cx, |s| s.tray_icon = v)
                 });
-            let autostart =
-                Self::toggle("autostart", self.autostart, false, cx, |this, v, _, cx| this.set_autostart(v, cx));
-            let hidden_disabled = !self.autostart || !settings.tray_icon;
-            let start_hidden =
-                Self::toggle("start-hidden", settings.start_hidden, hidden_disabled, cx, |this, v, _, cx| {
-                    state::update_settings(cx, |s| s.start_hidden = v);
-                    if this.autostart {
-                        this.set_autostart(true, cx);
-                    }
-                });
-            sections.push(section(
-                "General",
+                let close =
+                    Self::toggle("close-to-tray", settings.close_to_tray, !settings.tray_icon, cx, |_, v, _, cx| {
+                        state::update_settings(cx, |s| s.close_to_tray = v)
+                    });
+                let autostart =
+                    Self::toggle("autostart", self.autostart, false, cx, |this, v, _, cx| this.set_autostart(v, cx));
+                let hidden_disabled = !self.autostart || !settings.tray_icon;
+                let start_hidden =
+                    Self::toggle("start-hidden", settings.start_hidden, hidden_disabled, cx, |this, v, _, cx| {
+                        state::update_settings(cx, |s| s.start_hidden = v);
+                        if this.autostart {
+                            this.set_autostart(true, cx);
+                        }
+                    });
                 vec![
                     row("Show icon in the system tray", None, tray, cx),
                     row(
@@ -655,32 +709,56 @@ impl Render for SettingsPage {
                     ),
                     row("Start with Windows", None, autostart, cx),
                     row("Start in the tray", Some("Applies when Windows starts VaultDesk.".into()), start_hidden, cx),
-                ],
-                cx,
-            ));
+                ]
+            }
+            Section::Security => {
+                let lock = segmented("lock", &LOCK_CHOICES, settings.auto_lock_minutes, cx, |v, _, cx| {
+                    state::update_settings(cx, |s| s.auto_lock_minutes = v)
+                });
+                let clip = segmented("clip", &CLIPBOARD_CHOICES, settings.clipboard_clear_seconds, cx, |v, _, cx| {
+                    state::update_settings(cx, |s| s.clipboard_clear_seconds = v)
+                });
+                vec![row("Lock after inactivity", None, lock, cx), row("Clear copied passwords after", None, clip, cx)]
+            }
+            Section::Appearance => {
+                let appearance = segmented("theme", &THEME_CHOICES, settings.theme, cx, |v, window, cx| {
+                    state::update_settings(cx, |s| s.theme = v);
+                    theme::apply(v, Some(window), cx);
+                });
+                vec![row("Theme", None, appearance, cx)]
+            }
+            Section::Transfer => vec![self.render_import(cx), self.render_export(cx)],
+            Section::Connection => vec![self.render_server_row(cx), self.render_cloudflare(cx)],
+            Section::Account => {
+                let synced: SharedString = match &self.last_sync {
+                    Some(ts) => format!("Last synced {}", time_ago(ts)).into(),
+                    None => "Not synced yet".into(),
+                };
+                let actions =
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            btn("settings-sync")
+                                .ghost()
+                                .small()
+                                .icon(icon(Ico::RefreshCw))
+                                .label("Sync now")
+                                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::SyncNow))),
+                        )
+                        .child(
+                            btn("settings-logout").danger().small().label("Log out").on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| this.confirm_logout(window, cx)),
+                            ),
+                        );
+                vec![row(self.email.clone(), Some(synced), actions, cx)]
+            }
+            Section::About => self.render_about(cx),
         }
+    }
 
-        let lock = segmented("lock", &LOCK_CHOICES, settings.auto_lock_minutes, cx, |v, _, cx| {
-            state::update_settings(cx, |s| s.auto_lock_minutes = v)
-        });
-        let clip = segmented("clip", &CLIPBOARD_CHOICES, settings.clipboard_clear_seconds, cx, |v, _, cx| {
-            state::update_settings(cx, |s| s.clipboard_clear_seconds = v)
-        });
-        sections.push(section(
-            "Security",
-            vec![row("Lock after inactivity", None, lock, cx), row("Clear copied passwords after", None, clip, cx)],
-            cx,
-        ));
-
-        let appearance = segmented("theme", &THEME_CHOICES, settings.theme, cx, |v, window, cx| {
-            state::update_settings(cx, |s| s.theme = v);
-            theme::apply(v, Some(window), cx);
-        });
-        sections.push(section("Appearance", vec![row("Theme", None, appearance, cx)], cx));
-
+    fn render_cloudflare(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let saved = self.connection_saved;
-        let cloudflare = v_flex()
+        v_flex()
             .px_4()
             .py_3()
             .gap_2()
@@ -699,7 +777,7 @@ impl Render for SettingsPage {
                                     .child("Only needed when the server sits behind Cloudflare Access."),
                             ),
                     )
-                    .when(saved, |el| {
+                    .when(self.connection_saved, |el| {
                         el.child(
                             h_flex()
                                 .gap_1()
@@ -719,67 +797,75 @@ impl Render for SettingsPage {
             )
             .child(field(&self.cf_id).aria_label("Cloudflare Access client ID"))
             .child(field(&self.cf_secret).aria_label("Cloudflare Access client secret").mask_toggle())
-            .into_any_element();
-        let transfer = vec![self.render_import(cx), self.render_export(cx)];
-        sections.push(section("Import & export", transfer, cx));
-        sections.push(section("Connection", vec![self.render_server_row(cx), cloudflare], cx));
+            .into_any_element()
+    }
 
-        let synced: SharedString = match &self.last_sync {
-            Some(ts) => format!("Last synced {}", time_ago(ts)).into(),
-            None => "Not synced yet".into(),
-        };
-        let account_actions = h_flex()
-            .gap_2()
-            .child(
-                btn("settings-sync")
-                    .ghost()
-                    .small()
-                    .icon(icon(Ico::RefreshCw))
-                    .label("Sync now")
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::SyncNow))),
-            )
-            .child(
-                btn("settings-logout")
-                    .danger()
-                    .small()
-                    .label("Log out")
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.confirm_logout(window, cx))),
-            );
-        sections.push(section("Account", vec![row(self.email.clone(), Some(synced), account_actions, cx)], cx));
-
-        let about = self.render_about(cx);
-        sections.push(section("About", about, cx));
-
+    fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
         v_flex()
+            .w(px(236.))
+            .h_full()
+            .flex_none()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.sidebar_border)
+            .child(
+                h_flex().px_2().h(px(60.)).child(
+                    btn("settings-back")
+                        .ghost()
+                        .small()
+                        .icon(icon(Ico::ArrowLeft))
+                        .label("Back")
+                        .tooltip("Back to vault (Esc)")
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::Close))),
+                ),
+            )
+            .child(v_flex().px_2().gap_0p5().children(Section::all().into_iter().map(|section| {
+                let active = self.section == section;
+                h_flex()
+                    .id(SharedString::from(format!("settings-nav-{}", section.label())))
+                    .h(px(30.))
+                    .px_2()
+                    .gap_2()
+                    .rounded(theme.radius)
+                    .cursor_pointer()
+                    .text_sm()
+                    .when(active, |el| el.bg(theme.sidebar_accent).text_color(theme.foreground))
+                    .when(!active, |el| el.text_color(theme.muted_foreground).hover(|s| s.bg(theme.list_hover)))
+                    .child(icon(section.icon()).size(px(15.)).text_color(if active {
+                        theme.primary
+                    } else {
+                        theme.muted_foreground
+                    }))
+                    .child(section.label())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.section = section;
+                        cx.notify();
+                    }))
+            })))
+    }
+}
+
+impl Render for SettingsPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let section = self.section;
+        let rows = self.section_rows(section, cx);
+        h_flex()
             .size_full()
             .track_focus(&self.focus)
             .key_context("SettingsPage")
             .on_action(cx.listener(|_, _: &CloseSettings, _, cx| cx.emit(SettingsEvent::Close)))
+            .child(self.render_nav(cx))
             .child(
-                h_flex()
-                    .px_6()
-                    .h(px(60.))
-                    .flex_none()
-                    .justify_between()
-                    .child(div().text_lg().font_semibold().child("Settings"))
-                    .child(
-                        btn("close-settings")
-                            .ghost()
-                            .small()
-                            .icon(icon(Ico::X))
-                            .tooltip("Close (Esc)")
-                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::Close))),
-                    ),
-            )
-            .child(
-                div().id("settings-scroll").flex_1().overflow_y_scroll().child(
+                div().id("settings-scroll").flex_1().h_full().min_w_0().overflow_y_scroll().child(
                     v_flex()
-                        .px_6()
+                        .px_8()
                         .pb_8()
-                        .gap_6()
-                        .max_w(px(720.))
+                        .gap_4()
+                        .max_w(px(880.))
+                        .child(h_flex().h(px(60.)).child(div().text_xl().font_semibold().child(section.label())))
                         .children(self.error.clone().map(|e| error_text(e, cx).px_1()))
-                        .children(sections),
+                        .child(card(rows, cx)),
                 ),
             )
     }
