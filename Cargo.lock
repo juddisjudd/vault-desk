@@ -8224,7 +8224,7 @@ dependencies = [
 
 [[package]]
 name = "vault-desk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clipboard-win",
  "dirs 7.0.0",
@@ -8244,7 +8244,7 @@ dependencies = [
 
 [[package]]
 name = "vault-desk-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes 0.9.4",
  "argon2",
