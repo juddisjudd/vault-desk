@@ -1,0 +1,129 @@
+<p align="center">
+  <img src="assets/vault-desk.png" width="96" alt="VaultDesk icon">
+</p>
+
+<h1 align="center">VaultDesk</h1>
+
+<p align="center">A native Windows app for your Vaultwarden or Bitwarden vault.</p>
+
+<p align="center">
+  <a href="https://github.com/juddisjudd/vault-desk/releases/latest"><img src="https://img.shields.io/github/v/release/juddisjudd/vault-desk?sort=semver&label=release" alt="Latest release"></a>
+  <a href="https://github.com/juddisjudd/vault-desk/releases"><img src="https://img.shields.io/github/downloads/juddisjudd/vault-desk/total?label=downloads" alt="Total downloads"></a>
+  <a href="https://github.com/juddisjudd/vault-desk/actions/workflows/ci.yml"><img src="https://github.com/juddisjudd/vault-desk/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/juddisjudd/vault-desk" alt="License: GPL-3.0"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2B-0078D6" alt="Platform: Windows 10 or later">
+</p>
+
+<p align="center"><img src="assets/screenshot.png" alt="VaultDesk showing a login item with a live verification code"></p>
+
+## Install
+
+1. Download `VaultDesk-<version>-setup-x64.exe` from the [latest release](https://github.com/juddisjudd/vault-desk/releases/latest).
+2. Run it. It installs for your user account, so it needs no admin rights.
+3. Open VaultDesk. Enter your server URL, email and master password.
+
+The installer is not code-signed yet, so Windows SmartScreen may warn you. Click **More info**, then **Run anyway**.
+
+VaultDesk updates itself. When a new version is out, a dot appears on the settings gear.
+
+## What it does
+
+- Logs in with your master password (PBKDF2 or Argon2id). Two-step login works with an authenticator app, an email code or a YubiKey.
+- Shows, searches, creates, edits and deletes logins, cards, identities, secure notes and SSH keys, with folders, collections, favorites and trash.
+- Shows live verification codes (TOTP), generates passwords and keeps password history.
+- Imports and exports Bitwarden JSON and CSV files.
+- Works offline from an encrypted copy on your computer.
+
+Your vault is encrypted and decrypted on your computer, with the same protocol as the official Bitwarden apps.
+
+Security defaults:
+
+- The vault locks after 15 minutes without use. Ctrl+L locks it right away.
+- Copied passwords are kept out of Windows clipboard history and cloud clipboard, and are cleared after 30 seconds.
+
+On Windows, VaultDesk can also sit in the system tray. Turn on **Close to tray**, **Start with Windows** and **Start in the tray** in Settings. Opening VaultDesk again brings the running window forward.
+
+## Servers behind Cloudflare Access
+
+Cloudflare Access shows a browser login page to every request, so desktop apps can't get through. A service token fixes this. Setup takes about 10 minutes.
+
+1. In Cloudflare Zero Trust, go to **Access → Service credentials** and create a service token.
+2. Open the Access application for your Vaultwarden host. Add a policy with the action **Service Auth** that includes the token.
+3. In VaultDesk, click the shield icon in the server field. Paste the client ID and client secret.
+4. Click **Test**. It says "Connected to Vaultwarden" when the token works.
+
+VaultDesk opens the token fields by itself when it detects Cloudflare Access. It sends the token in the `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers, and stores both in Windows Credential Manager.
+
+## Import and export
+
+Both are in **Settings → Import & export**.
+
+| | Formats |
+| --- | --- |
+| Export | Encrypted JSON (password protected, the default), JSON, CSV (logins and notes only) |
+| Import | Bitwarden JSON (plain, password protected or account restricted), Bitwarden CSV, password CSVs from Chrome, Edge, Brave or Firefox |
+
+Export asks for your master password. It includes your personal items, not organization items. Import shows what it found before it uploads anything, then sends it all in one request.
+
+## Where your data lives
+
+| What | Where | Protection |
+| --- | --- | --- |
+| Settings, account info, offline vault copy | `%APPDATA%\VaultDesk` | Vault fields stay encrypted with your vault key |
+| Sign-in token, Cloudflare token, "remember this device" token | Windows Credential Manager, under `VaultDesk` | Windows credential store |
+| Decrypted vault | Memory, only while unlocked | Keys are wiped when the vault locks |
+
+The uninstaller asks whether to delete this data. To delete it yourself, run `vault-desk.exe --purge-data`.
+
+## Not supported yet
+
+- Duo, security keys (FIDO2/WebAuthn), SSO and passwordless login requests
+- Editing attachments, Sends, and creating items inside organizations
+- Items in Bitwarden's newer "blob" format (accounts on V2 encryption)
+
+## Build from source
+
+You need Rust (stable) on Windows 10 or later. The first build takes about 5 minutes.
+
+```powershell
+git clone https://github.com/juddisjudd/vault-desk
+cd vault-desk
+cargo run -p vault-desk
+```
+
+| Command | What it does |
+| --- | --- |
+| `cargo run -p vault-desk -- --demo` | Opens a sample vault with no server (debug builds only) |
+| `cargo test -p vault-desk-core` | Runs the core tests, including the official Bitwarden test vectors |
+| `pwsh scripts/build-installer.ps1` | Builds the release app and the installer into `dist/`. Needs [Inno Setup 6](https://jrsoftware.org/isinfo.php): `winget install JRSoftware.InnoSetup` |
+
+| Folder | Contents |
+| --- | --- |
+| `crates/core` | Server protocol, encryption, vault model, import/export, updater. No UI. |
+| `crates/app` | The desktop app, built with [GPUI Kit](https://gpui-kit.com) |
+| `installer/` | Inno Setup script |
+| `scripts/` | Installer build, icon generation, update key setup |
+| `.github/workflows/` | CI on every push, releases on every `v*` tag |
+
+## Releasing
+
+Pushing a `v*` tag builds the installer, signs it and publishes a GitHub Release. Installed copies check for releases every 6 hours. They install an update only if its signature matches, then restart.
+
+One-time setup, about 10 minutes:
+
+1. Run `pwsh scripts/new-update-key.ps1`. It saves a private signing key in your home folder and prints the public key.
+2. Run the two `gh` commands it prints. They store the private key as the `UPDATE_SIGNING_KEY` secret and the public key as the `UPDATE_PUBLIC_KEY` variable.
+3. Back up the key file offline. Anyone who has it can publish updates that VaultDesk will install.
+
+Each release:
+
+1. Set `version` under `[workspace.package]` in `Cargo.toml`.
+2. Commit, then run `git tag v<version>` and `git push origin v<version>`.
+
+The release job stops if the tag and `Cargo.toml` disagree, or if the two keys don't match. Builds made on your own computer have no key, so their updater stays off.
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).
+
+The Vaultwarden name and logo (`assets/vaultwarden/`) belong to the Vaultwarden project. VaultDesk is an independent app. It is not affiliated with or endorsed by Vaultwarden or Bitwarden.

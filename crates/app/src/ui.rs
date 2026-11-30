@@ -1,0 +1,114 @@
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme, Icon, WindowExt};
+use gpui_kit::component::{Sizable, h_flex};
+use gpui_kit::*;
+
+pub use gpui_kit::assets::IconName as Ico;
+
+use crate::{clipboard, state};
+
+pub fn icon(name: Ico) -> Icon {
+    Icon::new(name)
+}
+
+pub fn btn(id: impl Into<ElementId>) -> Button {
+    Button::new(id).cursor_pointer()
+}
+
+pub fn dialog_title(title: impl Into<SharedString>) -> impl IntoElement {
+    h_flex().w_full().justify_between().items_center().child(title.into()).child(
+        btn("dialog-close")
+            .ghost()
+            .xsmall()
+            .icon(icon(Ico::X))
+            .tooltip("Close")
+            .on_click(|_, window, cx| window.close_dialog(cx)),
+    )
+}
+
+pub fn field(state: &Entity<InputState>) -> Input {
+    Input::new(state).bordered(false)
+}
+
+pub fn brand_mark(size: f32, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .size(px(size))
+        .flex_none()
+        .rounded(px(size * 0.25))
+        .bg(theme.secondary)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon(Ico::Vault).size(px(size * 0.55)).text_color(theme.primary))
+}
+
+pub fn vaultwarden_mark(size: f32, color: Hsla) -> Svg {
+    svg().path(crate::assets::VAULTWARDEN_MARK).size(px(size)).flex_none().text_color(color)
+}
+
+pub fn vaultwarden_wordmark(height: f32, color: Hsla) -> Svg {
+    // The source artwork is 1365.83 x 280.49.
+    svg().path(crate::assets::VAULTWARDEN_WORDMARK).h(px(height)).w(px(height * 4.8695)).flex_none().text_color(color)
+}
+
+pub fn field_icon(name: Ico, cx: &App) -> Icon {
+    icon(name).size(px(15.)).text_color(cx.theme().muted_foreground)
+}
+
+pub fn time_ago(iso: &str) -> String {
+    let Ok(ts) = iso.parse::<jiff::Timestamp>() else { return "never".into() };
+    let secs = jiff::Timestamp::now().as_second() - ts.as_second();
+    match secs {
+        s if s < 45 => "just now".into(),
+        s if s < 90 => "1 minute ago".into(),
+        s if s < 3600 => format!("{} minutes ago", s / 60),
+        s if s < 7200 => "1 hour ago".into(),
+        s if s < 86_400 => format!("{} hours ago", s / 3600),
+        s if s < 172_800 => "yesterday".into(),
+        s => format!("{} days ago", s / 86_400),
+    }
+}
+
+pub fn format_date(iso: &str) -> String {
+    iso.parse::<jiff::Timestamp>()
+        .map(|ts| ts.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%b %-d, %Y, %-I:%M %p").to_string())
+        .unwrap_or_default()
+}
+
+pub fn copy_value(label: &str, value: &str, sensitive: bool, window: &mut Window, cx: &mut App) {
+    if value.is_empty() {
+        return;
+    }
+    let clear_after = state::settings(cx).clipboard_clear_seconds;
+    let token = if sensitive {
+        clipboard::write_secret(value, cx)
+    } else {
+        cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
+        None
+    };
+    let message = match (&token, clear_after) {
+        (Some(_), secs) if secs > 0 => format!("{label} copied. Clipboard clears in {secs} seconds."),
+        _ => format!("{label} copied."),
+    };
+    window.push_notification(Notification::success(message).autohide(true), cx);
+    if let (Some(token), true) = (token, clear_after > 0) {
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            cx.background_executor().timer(Duration::from_secs(clear_after as u64)).await;
+            cx.update(|cx| clipboard::clear_if_unchanged(&token, cx));
+        })
+        .detach();
+    }
+}
+
+pub fn error_text(message: impl Into<SharedString>, cx: &App) -> Div {
+    div().text_sm().text_color(cx.theme().danger).child(message.into())
+}
+
+pub fn mono_font(cx: &App) -> SharedString {
+    cx.theme().mono_font_family.clone()
+}

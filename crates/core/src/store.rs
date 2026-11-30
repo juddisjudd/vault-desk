@@ -1,0 +1,216 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+
+use crate::api::Header;
+use crate::crypto::KdfParams;
+use crate::error::{Error, Result};
+use crate::generator::PasswordOptions;
+
+const KEYRING_SERVICE: &str = "VaultDesk";
+const SETTINGS_FILE: &str = "settings.json";
+const ACCOUNT_FILE: &str = "account.json";
+const CACHE_FILE: &str = "vault-cache.json";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemePreference {
+    System,
+    Light,
+    #[default]
+    Dark,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub server_url: String,
+    pub email: String,
+    pub device_id: String,
+    pub auto_lock_minutes: u32,
+    pub clipboard_clear_seconds: u32,
+    pub theme: ThemePreference,
+    pub generator: PasswordOptions,
+    pub tray_icon: bool,
+    pub close_to_tray: bool,
+    pub start_hidden: bool,
+    pub check_for_updates: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            server_url: String::new(),
+            email: String::new(),
+            device_id: uuid::Uuid::new_v4().to_string(),
+            auto_lock_minutes: 15,
+            clipboard_clear_seconds: 30,
+            theme: ThemePreference::Dark,
+            generator: PasswordOptions::default(),
+            tray_icon: true,
+            close_to_tray: false,
+            start_hidden: false,
+            check_for_updates: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountState {
+    pub server_url: String,
+    pub email: String,
+    pub kdf: KdfParams,
+    pub protected_user_key: String,
+    pub last_sync: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Store {
+    dir: PathBuf,
+    service: String,
+}
+
+impl Store {
+    pub fn open_default() -> Result<Self> {
+        Self::open_profile(None)
+    }
+
+    pub fn open_profile(profile: Option<&str>) -> Result<Self> {
+        let base = dirs::data_dir().ok_or_else(|| Error::Storage("no application data folder".into()))?;
+        let name = match profile {
+            Some(p) => format!("{KEYRING_SERVICE}-{p}"),
+            None => KEYRING_SERVICE.to_string(),
+        };
+        let mut store = Self::open(base.join(&name))?;
+        store.service = name;
+        Ok(store)
+    }
+
+    pub fn open(dir: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self { dir, service: KEYRING_SERVICE.to_string() })
+    }
+
+    fn secret_entry(&self, name: &str) -> Result<keyring::Entry> {
+        keyring::Entry::new(&self.service, name).map_err(|e| Error::Storage(format!("credential store: {e}")))
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn read_json<T: DeserializeOwned>(&self, file: &str) -> Result<Option<T>> {
+        let path = self.dir.join(file);
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).map_err(|e| Error::Storage(format!("{file}: {e}")))?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn write_json<T: Serialize>(&self, file: &str, value: &T) -> Result<()> {
+        let path = self.dir.join(file);
+        let tmp = self.dir.join(format!("{file}.tmp"));
+        std::fs::write(&tmp, serde_json::to_vec(value)?)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    fn remove(&self, file: &str) -> Result<()> {
+        match std::fs::remove_file(self.dir.join(file)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn load_settings(&self) -> Settings {
+        let settings = self.read_json::<Settings>(SETTINGS_FILE).ok().flatten();
+        let fresh = settings.is_none();
+        let settings = settings.unwrap_or_default();
+        if fresh {
+            let _ = self.save_settings(&settings);
+        }
+        settings
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> Result<()> {
+        self.write_json(SETTINGS_FILE, settings)
+    }
+
+    pub fn load_account(&self) -> Result<Option<AccountState>> {
+        self.read_json(ACCOUNT_FILE)
+    }
+
+    pub fn save_account(&self, account: &AccountState) -> Result<()> {
+        self.write_json(ACCOUNT_FILE, account)
+    }
+
+    pub fn load_cache(&self) -> Result<Option<Value>> {
+        self.read_json(CACHE_FILE)
+    }
+
+    pub fn save_cache(&self, cache: &Value) -> Result<()> {
+        self.write_json(CACHE_FILE, cache)
+    }
+
+    pub fn clear_account(&self) -> Result<()> {
+        self.remove(ACCOUNT_FILE)?;
+        self.remove(CACHE_FILE)?;
+        self.delete_secret("refresh-token")
+    }
+
+    pub fn get_secret(&self, name: &str) -> Result<Option<String>> {
+        match self.secret_entry(name)?.get_password() {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(Error::Storage(format!("credential store: {e}"))),
+        }
+    }
+
+    pub fn set_secret(&self, name: &str, value: &str) -> Result<()> {
+        self.secret_entry(name)?.set_password(value).map_err(|e| Error::Storage(format!("credential store: {e}")))
+    }
+
+    pub fn delete_secret(&self, name: &str) -> Result<()> {
+        match self.secret_entry(name)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(Error::Storage(format!("credential store: {e}"))),
+        }
+    }
+
+    pub fn load_headers(&self) -> Vec<Header> {
+        self.get_secret("server-headers").ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    pub fn save_headers(&self, headers: &[Header]) -> Result<()> {
+        let headers: Vec<&Header> = headers.iter().filter(|h| !h.name.trim().is_empty()).collect();
+        if headers.is_empty() {
+            self.delete_secret("server-headers")
+        } else {
+            self.set_secret("server-headers", &serde_json::to_string(&headers)?)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_and_defaults() {
+        let dir = std::env::temp_dir().join(format!("vaultdesk-test-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.clone()).unwrap();
+        let mut s = store.load_settings();
+        assert_eq!(s.auto_lock_minutes, 15);
+        assert!(!s.device_id.is_empty());
+        let device_id = s.device_id.clone();
+        s.server_url = "https://vault.example.com".into();
+        store.save_settings(&s).unwrap();
+        let loaded = store.load_settings();
+        assert_eq!(loaded.server_url, "https://vault.example.com");
+        assert_eq!(loaded.device_id, device_id);
+        assert!(store.load_account().unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

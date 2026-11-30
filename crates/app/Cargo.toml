@@ -1,0 +1,25 @@
+[package]
+name = "vault-desk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dirs = "7.0.0"
+env_logger = "0.11.12"
+gpui-kit = "0.12.0"
+jiff = "1.0.3"
+log = "0.4.35"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+vault-desk-core = { version = "0.1.0", path = "../core" }
+
+[target."cfg(windows)".dependencies]
+clipboard-win = "5.4.3"
+raw-window-handle = "0.6.2"
+tray-icon = "0.27.0"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_Security"] }
+winreg = "0.56.0"
+
+[build-dependencies]
+embed-resource = "3.0.12"

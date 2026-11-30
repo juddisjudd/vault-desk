@@ -1,0 +1,1878 @@
+use std::collections::HashSet;
+use std::ops::Range;
+use std::time::Duration;
+
+use gpui_kit::component::button::{ButtonVariant, ButtonVariants};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme, Disableable, Sizable, StyledExt, WindowExt, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use serde_json::Value;
+use vault_desk_core::Error;
+use vault_desk_core::session::{self, Session};
+use vault_desk_core::totp;
+use vault_desk_core::transfer::{self, ExportFormat, ImportBundle, Parsed};
+use vault_desk_core::vault::{CustomFieldKind, ItemDraft, ItemKind, VaultItem};
+
+use crate::app::{AppView, FocusSearch, NewItem, SyncNow};
+use crate::generator::GeneratorPanel;
+use crate::item_form::{FormEvent, ItemForm, kind_icon};
+use crate::settings::{ExportUi, ImportUi, SettingsEvent, SettingsPage};
+use crate::state;
+use crate::ui::{
+    Ico, btn, copy_value, dialog_title, error_text, field, field_icon, format_date, icon, mono_font, time_ago,
+};
+
+const SIDEBAR_W: f32 = 236.;
+const LIST_W: f32 = 320.;
+const ROW_H: f32 = 54.;
+const AUTO_SYNC: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Filter {
+    All,
+    Favorites,
+    Trash,
+    Kind(ItemKind),
+    Folder(Option<String>),
+    Collection(String),
+}
+
+struct PendingImport {
+    content: String,
+    bundle: Option<ImportBundle>,
+}
+
+struct Nav {
+    id: SharedString,
+    ico: Ico,
+    label: SharedString,
+    count: usize,
+    filter: Filter,
+}
+
+impl Nav {
+    fn new(
+        id: impl Into<SharedString>,
+        ico: Ico,
+        label: impl Into<SharedString>,
+        count: usize,
+        filter: Filter,
+    ) -> Self {
+        Self { id: id.into(), ico, label: label.into(), count, filter }
+    }
+}
+
+struct DetailField {
+    key: String,
+    label: SharedString,
+    value: String,
+    secret: bool,
+    mono: bool,
+    lead: Option<Ico>,
+}
+
+#[derive(Clone)]
+enum Guarded {
+    Reveal(String),
+    Copy { label: String, value: String },
+    Edit,
+}
+
+pub struct VaultView {
+    app: WeakEntity<AppView>,
+    session: Session,
+    filter: Filter,
+    search: Entity<InputState>,
+    query: String,
+    visible: Vec<usize>,
+    selected: Option<String>,
+    revealed: HashSet<String>,
+    reprompt_passed: HashSet<String>,
+    editor: Option<Entity<ItemForm>>,
+    settings: Option<Entity<SettingsPage>>,
+    pending_import: Option<PendingImport>,
+    syncing: bool,
+    sync_error: Option<SharedString>,
+    list_scroll: UniformListScrollHandle,
+    focus: FocusHandle,
+    _tasks: Vec<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+fn launch_url(uri: &str) -> Option<String> {
+    let uri = uri.trim();
+    if uri.is_empty() || uri.starts_with("androidapp://") || uri.starts_with("iosapp://") {
+        return None;
+    }
+    if uri.contains("://") { Some(uri.to_string()) } else { Some(format!("https://{uri}")) }
+}
+
+fn group_code(code: &str) -> String {
+    if code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) {
+        format!("{} {}", &code[..3], &code[3..])
+    } else if code.len() == 8 && code.chars().all(|c| c.is_ascii_digit()) {
+        format!("{} {}", &code[..4], &code[4..])
+    } else {
+        code.to_string()
+    }
+}
+
+fn masked(value: &str) -> String {
+    "•".repeat(value.chars().count().clamp(8, 16))
+}
+
+impl VaultView {
+    pub fn new(app: WeakEntity<AppView>, session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let search_sub = cx.subscribe_in(&search, window, |this: &mut Self, input, ev: &InputEvent, _, cx| match ev {
+            InputEvent::Change => {
+                this.query = input.read(cx).value().trim().to_lowercase();
+                this.refresh_visible(cx);
+            }
+            InputEvent::PressEnter { .. } => {
+                if let Some(&ix) = this.visible.first() {
+                    let id = this.session.vault.items[ix].id.clone();
+                    this.select(Some(id), cx);
+                }
+            }
+            _ => {}
+        });
+
+        let ticker = cx.spawn(async move |this, cx| {
+            let mut since_sync = Duration::ZERO;
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                since_sync += Duration::from_secs(1);
+                let due = since_sync >= AUTO_SYNC;
+                if due {
+                    since_sync = Duration::ZERO;
+                }
+                let alive = this.update(cx, |this, cx| {
+                    if due {
+                        this.sync(cx);
+                    }
+                    if this.editor.is_none() && this.selected_item().is_some_and(|i| !i.value("totp").is_empty()) {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let mut view = Self {
+            app,
+            session,
+            filter: Filter::All,
+            search,
+            query: String::new(),
+            visible: Vec::new(),
+            selected: None,
+            revealed: HashSet::new(),
+            reprompt_passed: HashSet::new(),
+            editor: None,
+            settings: None,
+            pending_import: None,
+            syncing: false,
+            sync_error: None,
+            list_scroll: UniformListScrollHandle::new(),
+            focus,
+            _tasks: vec![ticker],
+            _subscriptions: vec![search_sub, cx.observe(&crate::updater::entity(cx), |_, _, cx| cx.notify())],
+        };
+        view.refresh_visible(cx);
+        // Reserved .invalid hosts (the demo vault) can never answer.
+        if !view.session.api.base_url().ends_with(".invalid") {
+            view.sync(cx);
+        }
+        view
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn demo_open(&mut self, id: &str, edit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match id {
+            "settings" => self.open_settings(window, cx),
+            "export" => {
+                self.open_settings(window, cx);
+                if let Some(page) = &self.settings {
+                    page.update(cx, |p, cx| p.set_export_ui(crate::settings::ExportUi::Open, window, cx));
+                }
+            }
+            "generator" => self.open_generator(window, cx),
+            _ => {
+                self.select(Some(id.to_string()), cx);
+                if edit {
+                    self.perform(id.to_string(), Guarded::Edit, window, cx);
+                }
+            }
+        }
+    }
+
+    fn selected_item(&self) -> Option<&VaultItem> {
+        self.selected.as_deref().and_then(|id| self.session.vault.item(id))
+    }
+
+    fn matches_filter(&self, item: &VaultItem) -> bool {
+        if self.filter == Filter::Trash {
+            return item.deleted;
+        }
+        if item.deleted {
+            return false;
+        }
+        match &self.filter {
+            Filter::All | Filter::Trash => true,
+            Filter::Favorites => item.favorite,
+            Filter::Kind(k) => item.kind == *k,
+            Filter::Folder(f) => item.org_id.is_none() && item.folder_id == *f,
+            Filter::Collection(c) => item.collection_ids.contains(c),
+        }
+    }
+
+    fn refresh_visible(&mut self, cx: &mut Context<Self>) {
+        let items = &self.session.vault.items;
+        self.visible =
+            (0..items.len()).filter(|&i| self.matches_filter(&items[i]) && items[i].matches(&self.query)).collect();
+        cx.notify();
+    }
+
+    fn select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.selected != id {
+            self.revealed.clear();
+        }
+        self.selected = id;
+        cx.notify();
+    }
+
+    fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.settings = None;
+        self.filter = filter;
+        self.refresh_visible(cx);
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn persist(&mut self, synced: bool, cx: &mut Context<Self>) {
+        if synced {
+            self.session.account.last_sync = Some(jiff::Timestamp::now().to_string());
+        }
+        let store = state::store(cx);
+        let cache = self.session.vault.to_cache();
+        let account = self.session.account.clone();
+        let refresh = self.session.api.refresh_token();
+        cx.background_spawn(async move {
+            let result = (|| -> vault_desk_core::Result<()> {
+                store.save_cache(&cache)?;
+                store.save_account(&account)?;
+                if let Some(refresh) = refresh
+                    && store.get_secret("refresh-token")?.as_deref() != Some(refresh.as_str())
+                {
+                    store.set_secret("refresh-token", &refresh)?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                log::error!("saving vault cache failed: {e}");
+            }
+        })
+        .detach();
+    }
+
+    fn handle_api_error(&mut self, e: &Error, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if matches!(e, Error::SessionExpired) {
+            let app = self.app.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = app.update(cx, |app, cx| {
+                    app.show_login(Some("Your session expired. Log in again to keep syncing.".into()), window, cx)
+                });
+            });
+            return true;
+        }
+        false
+    }
+
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        if self.syncing {
+            return;
+        }
+        self.syncing = true;
+        cx.notify();
+        let api = self.session.api.clone();
+        let key = self.session.vault.user_key().clone();
+        let task = cx.background_spawn(async move { session::fetch_vault(&api, key) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.syncing = false;
+                match result {
+                    Ok(vault) => {
+                        this.session.vault = vault;
+                        this.sync_error = None;
+                        this.refresh_visible(cx);
+                        this.persist(true, cx);
+                        if let Some(page) = &this.settings {
+                            let last = this.session.account.last_sync.clone();
+                            page.update(cx, |p, cx| p.set_last_sync(last, cx));
+                        }
+                    }
+                    Err(Error::SessionExpired) => {
+                        this.sync_error = Some("Session expired. Log in again to sync.".into());
+                    }
+                    Err(e) => this.sync_error = Some(e.to_string().into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sync_now(&mut self, _: &SyncNow, _window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(&self.sync_error, Some(msg) if msg.starts_with("Session expired")) {
+            let app = self.app.clone();
+            _window.defer(cx, move |window, cx| {
+                let _ = app.update(cx, |app, cx| app.show_login(None, window, cx));
+            });
+            return;
+        }
+        self.sync(cx);
+    }
+
+    fn open_editor(&mut self, draft: ItemDraft, window: &mut Window, cx: &mut Context<Self>) {
+        let folders = self.session.vault.folders.clone();
+        let form = cx.new(|cx| ItemForm::new(draft, &folders, window, cx));
+        self._subscriptions.push(cx.subscribe_in(
+            &form,
+            window,
+            |this: &mut Self, form, ev: &FormEvent, window, cx| match ev {
+                FormEvent::Cancel => {
+                    this.editor = None;
+                    cx.notify();
+                }
+                FormEvent::Save(draft) => this.save_draft(form.clone(), draft.clone(), window, cx),
+            },
+        ));
+        self.editor = Some(form);
+        cx.notify();
+    }
+
+    fn new_item(&mut self, _: &NewItem, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = match self.filter {
+            Filter::Kind(k) => k,
+            _ => ItemKind::Login,
+        };
+        let mut draft = ItemDraft::new(kind);
+        if let Filter::Folder(Some(folder)) = &self.filter {
+            draft.folder_id = Some(folder.clone());
+        }
+        draft.favorite = self.filter == Filter::Favorites;
+        self.open_editor(draft, window, cx);
+    }
+
+    fn save_draft(&mut self, form: Entity<ItemForm>, draft: ItemDraft, window: &mut Window, cx: &mut Context<Self>) {
+        let body = match self.session.vault.build_cipher_request(&draft) {
+            Ok(body) => body,
+            Err(e) => {
+                form.update(cx, |f, cx| f.set_error(e.to_string(), cx));
+                return;
+            }
+        };
+        form.update(cx, |f, cx| f.set_saving(true, cx));
+        let api = self.session.api.clone();
+        let id = draft.id.clone();
+        let task = cx.background_spawn(async move {
+            match &id {
+                Some(id) => api.update_cipher(id, &body),
+                None => api.create_cipher(&body),
+            }
+        });
+        let is_new = draft.id.is_none();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(raw) => {
+                    let saved_id = this.session.vault.upsert_raw_cipher(raw);
+                    this.editor = None;
+                    this.refresh_visible(cx);
+                    this.select(saved_id, cx);
+                    this.persist(false, cx);
+                    let msg = if is_new { "Item created." } else { "Changes saved." };
+                    window.push_notification(Notification::success(msg).autohide(true), cx);
+                }
+                Err(e) => {
+                    if this.handle_api_error(&e, window, cx) {
+                        return;
+                    }
+                    let message = match &e {
+                        Error::Server { message, .. } if message.contains("out of date") => {
+                            "This item changed on the server. Sync, then make your edit again.".to_string()
+                        }
+                        other => other.to_string(),
+                    };
+                    form.update(cx, |f, cx| f.set_error(message, cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_favorite(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.session.vault.item(&id) else { return };
+        let mut draft = ItemDraft::from_item(item);
+        draft.favorite = !draft.favorite;
+        let body = match self.session.vault.build_cipher_request(&draft) {
+            Ok(b) => b,
+            Err(e) => {
+                window.push_notification(Notification::error(e.to_string()), cx);
+                return;
+            }
+        };
+        let api = self.session.api.clone();
+        let task = cx.background_spawn(async move { api.update_cipher(&id, &body) });
+        self.run_mutation(
+            task,
+            None,
+            |this, raw, _| {
+                this.session.vault.upsert_raw_cipher(raw);
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn run_mutation<T: Send + 'static>(
+        &mut self,
+        task: Task<vault_desk_core::Result<T>>,
+        success: Option<&'static str>,
+        apply: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(value) => {
+                    apply(this, value, cx);
+                    this.refresh_visible(cx);
+                    this.persist(false, cx);
+                    if let Some(msg) = success {
+                        window.push_notification(Notification::success(msg).autohide(true), cx);
+                    }
+                }
+                Err(e) => {
+                    if !this.handle_api_error(&e, window, cx) {
+                        window.push_notification(Notification::error(e.to_string()), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn move_to_trash(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.session.api.clone();
+        let target = id.clone();
+        let task = cx.background_spawn(async move { api.trash_cipher(&target) });
+        self.run_mutation(
+            task,
+            Some("Moved to trash."),
+            move |this, _, cx| {
+                this.session.vault.set_deleted(&id, true);
+                this.select(None, cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn restore(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.session.api.clone();
+        let target = id.clone();
+        let task = cx.background_spawn(async move { api.restore_cipher(&target) });
+        self.run_mutation(
+            task,
+            Some("Item restored."),
+            move |this, raw: Value, _| {
+                if raw.get("id").is_some() {
+                    this.session.vault.upsert_raw_cipher(raw);
+                } else {
+                    this.session.vault.set_deleted(&id, false);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn confirm_delete_forever(&mut self, id: String, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            let id = id.clone();
+            alert
+                .title(format!("Delete “{name}” forever?"))
+                .description("You cannot undo this.")
+                .confirm()
+                .ok_text("Delete forever")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let id = id.clone();
+                    let _ = view.update(cx, |this, cx| {
+                        let api = this.session.api.clone();
+                        let target = id.clone();
+                        let task = cx.background_spawn(async move { api.delete_cipher(&target) });
+                        this.run_mutation(
+                            task,
+                            Some("Item deleted."),
+                            move |this, _, cx| {
+                                this.session.vault.remove_item(&id);
+                                this.select(None, cx);
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                    true
+                })
+                .on_cancel(|_, _, _| true)
+        });
+    }
+
+    fn open_folder_dialog(&mut self, folder: Option<(String, String)>, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = folder.as_ref().map(|(_, n)| n.clone()).unwrap_or_default();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Folder name").default_value(initial));
+        input.update(cx, |s, cx| s.focus(window, cx));
+        let view = cx.entity().downgrade();
+        let title = if folder.is_some() { "Edit folder" } else { "New folder" };
+        let enter_id = folder.as_ref().map(|(id, _)| id.clone());
+        self._subscriptions.push(cx.subscribe_in(
+            &input,
+            window,
+            move |this: &mut Self, input, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    let name = input.read(cx).value().trim().to_string();
+                    if !name.is_empty() {
+                        window.close_dialog(cx);
+                        this.save_folder(enter_id.clone(), name, window, cx);
+                    }
+                }
+            },
+        ));
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let view = view.clone();
+            let view_for_delete = view.clone();
+            let input_for_save = input.clone();
+            let folder_id = folder.as_ref().map(|(id, _)| id.clone());
+            let save = move |window: &mut Window, cx: &mut App| {
+                let name = input_for_save.read(cx).value().trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                window.close_dialog(cx);
+                let folder_id = folder_id.clone();
+                let _ = view.update(cx, |this, cx| this.save_folder(folder_id, name, window, cx));
+            };
+            let save = std::rc::Rc::new(save);
+            let save_click = save.clone();
+            let delete = folder.clone().map(|(id, name)| {
+                btn("folder-delete").ghost().icon(icon(Ico::Trash)).tooltip("Delete folder").on_click(
+                    move |_, window, cx| {
+                        window.close_dialog(cx);
+                        let (id, name) = (id.clone(), name.clone());
+                        let _ = view_for_delete.update(cx, |this, cx| this.confirm_delete_folder(id, name, window, cx));
+                    },
+                )
+            });
+            dialog
+                .close_button(false)
+                .title(dialog_title(title))
+                .w(px(400.))
+                .child(
+                    v_flex().gap_4().child(field(&input).aria_label("Folder name")).child(
+                        h_flex()
+                            .gap_2()
+                            .children(delete)
+                            .child(div().flex_1())
+                            .child(
+                                btn("folder-cancel")
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                btn("folder-save")
+                                    .primary()
+                                    .label("Save")
+                                    .on_click(move |_, window, cx| save_click(window, cx)),
+                            ),
+                    ),
+                )
+                .text_color(cx.theme().foreground)
+        });
+    }
+
+    fn save_folder(&mut self, id: Option<String>, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let encrypted = match self.session.vault.encrypt_folder_name(&name) {
+            Ok(e) => e,
+            Err(e) => {
+                window.push_notification(Notification::error(e.to_string()), cx);
+                return;
+            }
+        };
+        let api = self.session.api.clone();
+        let task = cx.background_spawn(async move {
+            match &id {
+                Some(id) => api.update_folder(id, &encrypted),
+                None => api.create_folder(&encrypted),
+            }
+        });
+        self.run_mutation(
+            task,
+            Some("Folder saved."),
+            |this, raw: Value, cx| {
+                this.session.vault.upsert_raw_folder(&raw);
+                cx.notify();
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn confirm_delete_folder(&mut self, id: String, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            let id = id.clone();
+            alert
+                .title(format!("Delete folder “{name}”?"))
+                .description("Items in this folder are kept and move to No folder.")
+                .confirm()
+                .ok_text("Delete folder")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let id = id.clone();
+                    let _ = view.update(cx, |this, cx| {
+                        let api = this.session.api.clone();
+                        let target = id.clone();
+                        let task = cx.background_spawn(async move { api.delete_folder(&target) });
+                        this.run_mutation(
+                            task,
+                            Some("Folder deleted."),
+                            move |this, _, cx| {
+                                this.session.vault.remove_folder(&id);
+                                this.set_filter(Filter::All, cx);
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                    true
+                })
+                .on_cancel(|_, _, _| true)
+        });
+    }
+
+    fn open_generator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = cx.new(GeneratorPanel::new);
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.close_button(false).title(dialog_title("Password generator")).w(px(460.)).child(panel.clone())
+        });
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.take().is_some() {
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let account = &self.session.account;
+        let (email, server, last) = (account.email.clone(), account.server_url.clone(), account.last_sync.clone());
+        let api = self.session.api.clone();
+        let page = cx.new(|cx| SettingsPage::new(email, server, last, api, window, cx));
+        self._subscriptions.push(cx.subscribe_in(
+            &page,
+            window,
+            |this: &mut Self, page, ev: &SettingsEvent, window, cx| match ev {
+                SettingsEvent::Close => {
+                    this.settings = None;
+                    this.focus.focus(window, cx);
+                    cx.notify();
+                }
+                SettingsEvent::SyncNow => this.sync(cx),
+                SettingsEvent::Logout => {
+                    let app = this.app.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = app.update(cx, |app, cx| app.logout(window, cx));
+                    });
+                }
+                SettingsEvent::Export { format, file_password, master_password } => {
+                    this.export(page.clone(), *format, file_password.clone(), master_password.clone(), window, cx)
+                }
+                SettingsEvent::ImportPick => this.import_pick(page.clone(), window, cx),
+                SettingsEvent::ImportPassword(password) => {
+                    let content = this.pending_import.as_ref().map(|p| p.content.clone()).unwrap_or_default();
+                    this.parse_import(page.clone(), content, Some(password.clone()), window, cx);
+                }
+                SettingsEvent::ImportConfirm => this.import_confirm(page.clone(), window, cx),
+                SettingsEvent::SaveConnection(headers) => {
+                    if let Err(e) = state::store(cx).save_headers(headers) {
+                        window.push_notification(Notification::error(e.to_string()), cx);
+                        return;
+                    }
+                    this.session.api.set_headers(headers.clone());
+                    page.update(cx, |p, cx| p.connection_saved(cx));
+                    this.sync(cx);
+                }
+            },
+        ));
+        self.settings = Some(page);
+        cx.notify();
+    }
+
+    fn export(
+        &mut self,
+        page: Entity<SettingsPage>,
+        format: ExportFormat,
+        file_password: Option<String>,
+        master_password: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let account = self.session.account.clone();
+        let kdf = account.kdf;
+        let verify = cx.background_spawn(async move { session::verify_master_password(&account, &master_password) });
+        let page_ui = |page: &Entity<SettingsPage>, ui: ExportUi, window: &mut Window, cx: &mut App| {
+            page.update(cx, |p, cx| p.set_export_ui(ui, window, cx));
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            if !verify.await {
+                let _ = cx
+                    .update(|window, cx| page_ui(&page, ExportUi::Error("Wrong master password.".into()), window, cx));
+                return;
+            }
+            let plain = this.update(cx, |this, _| match format {
+                ExportFormat::Csv => transfer::export_csv(&this.session.vault),
+                _ => {
+                    serde_json::to_string_pretty(&transfer::export_json_value(&this.session.vault)).map_err(Into::into)
+                }
+            });
+            let plain = match plain {
+                Ok(Ok(text)) => text,
+                Ok(Err(e)) => {
+                    let _ = cx.update(|window, cx| page_ui(&page, ExportUi::Error(e.to_string().into()), window, cx));
+                    return;
+                }
+                Err(_) => return,
+            };
+            let content = match (format, file_password) {
+                (ExportFormat::EncryptedJson, Some(pw)) => {
+                    match cx.background_spawn(async move { transfer::encrypt_export(&plain, &pw, &kdf) }).await {
+                        Ok(text) => text,
+                        Err(e) => {
+                            let _ = cx
+                                .update(|window, cx| page_ui(&page, ExportUi::Error(e.to_string().into()), window, cx));
+                            return;
+                        }
+                    }
+                }
+                _ => plain,
+            };
+            let date =
+                jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d").to_string();
+            let name = format!("vaultdesk-export-{date}.{}", format.extension());
+            let dir = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default();
+            let Ok(prompt) = cx.update(|_, cx| cx.prompt_for_new_path(&dir, Some(&name))) else { return };
+            let path = match prompt.await {
+                Ok(Ok(Some(path))) => path,
+                _ => {
+                    let _ = cx.update(|window, cx| page_ui(&page, ExportUi::Open, window, cx));
+                    return;
+                }
+            };
+            let written = cx.background_spawn(async move { std::fs::write(&path, content).map(|_| path) }).await;
+            let ui = match written {
+                Ok(path) => ExportUi::Done(format!("Saved to {}.", path.display()).into()),
+                Err(e) => ExportUi::Error(format!("Could not save the file: {e}").into()),
+            };
+            let _ = cx.update(|window, cx| page_ui(&page, ui, window, cx));
+        })
+        .detach();
+    }
+
+    fn import_pick(&mut self, page: Entity<SettingsPage>, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match prompt.await {
+                Ok(Ok(Some(mut paths))) if !paths.is_empty() => paths.remove(0),
+                _ => return,
+            };
+            let _ = cx.update(|window, cx| page.update(cx, |p, cx| p.set_import_ui(ImportUi::Reading, window, cx)));
+            let content = cx.background_spawn(async move { std::fs::read_to_string(&path) }).await;
+            let _ = this.update_in(cx, |this, window, cx| match content {
+                Ok(content) => this.parse_import(page, content, None, window, cx),
+                Err(e) => page.update(cx, |p, cx| {
+                    p.set_import_ui(ImportUi::Error(format!("Could not read the file: {e}").into()), window, cx)
+                }),
+            });
+        })
+        .detach();
+    }
+
+    fn parse_import(
+        &mut self,
+        page: Entity<SettingsPage>,
+        content: String,
+        password: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ui = match transfer::parse(&content, password.as_deref(), &self.session.vault) {
+            Ok(Parsed::NeedsPassword) => {
+                self.pending_import = Some(PendingImport { content, bundle: None });
+                ImportUi::NeedsPassword(None)
+            }
+            Ok(Parsed::Ready(bundle)) => {
+                let ui = ImportUi::Ready {
+                    items: bundle.items.len(),
+                    folders: bundle.folders.len(),
+                    skipped: bundle.skipped,
+                };
+                self.pending_import = Some(PendingImport { content: String::new(), bundle: Some(bundle) });
+                ui
+            }
+            Err(Error::WrongPassword) => {
+                self.pending_import = Some(PendingImport { content, bundle: None });
+                ImportUi::NeedsPassword(Some("Wrong file password.".into()))
+            }
+            Err(e) => {
+                self.pending_import = None;
+                ImportUi::Error(e.to_string().into())
+            }
+        };
+        page.update(cx, |p, cx| p.set_import_ui(ui, window, cx));
+    }
+
+    fn import_confirm(&mut self, page: Entity<SettingsPage>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bundle) = self.pending_import.take().and_then(|p| p.bundle) else { return };
+        let body = match transfer::build_import_request(&self.session.vault, &bundle) {
+            Ok(body) => body,
+            Err(e) => {
+                page.update(cx, |p, cx| p.set_import_ui(ImportUi::Error(e.to_string().into()), window, cx));
+                return;
+            }
+        };
+        page.update(cx, |p, cx| p.set_import_ui(ImportUi::Importing, window, cx));
+        let count = bundle.items.len();
+        let api = self.session.api.clone();
+        let task = cx.background_spawn(async move { api.import(&body) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let ui = match result {
+                    Ok(()) => {
+                        this.sync(cx);
+                        ImportUi::Done(format!("Imported {count} items.").into())
+                    }
+                    Err(e) => {
+                        if this.handle_api_error(&e, window, cx) {
+                            return;
+                        }
+                        ImportUi::Error(format!("Import failed: {e}").into())
+                    }
+                };
+                page.update(cx, |p, cx| p.set_import_ui(ui, window, cx));
+            });
+        })
+        .detach();
+    }
+
+    fn lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = app.update(cx, |app, cx| app.lock(window, cx));
+        });
+    }
+
+    fn guarded(&mut self, item_id: &str, action: Guarded, window: &mut Window, cx: &mut Context<Self>) {
+        let needs_prompt =
+            self.session.vault.item(item_id).is_some_and(|i| i.reprompt) && !self.reprompt_passed.contains(item_id);
+        if !needs_prompt {
+            self.perform(item_id.to_string(), action, window, cx);
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Master password"));
+        input.update(cx, |s, cx| s.focus(window, cx));
+        let view = cx.entity().downgrade();
+        let item_id = item_id.to_string();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            let input_for_verify = input.clone();
+            let item_id = item_id.clone();
+            let action = action.clone();
+            let verify = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                let password = input_for_verify.read(cx).value().to_string();
+                let item_id = item_id.clone();
+                let action = action.clone();
+                let _ = view.update(cx, |this, cx| this.verify_reprompt(item_id, password, action, window, cx));
+            });
+            let verify_click = verify.clone();
+            dialog.close_button(false).title(dialog_title("Confirm master password")).w(px(400.)).child(
+                v_flex().gap_4().child(field(&input).mask_toggle()).child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            btn("rp-cancel").ghost().label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            btn("rp-ok")
+                                .primary()
+                                .label("Continue")
+                                .on_click(move |_, window, cx| verify_click(window, cx)),
+                        ),
+                ),
+            )
+        });
+    }
+
+    fn verify_reprompt(
+        &mut self,
+        item_id: String,
+        password: String,
+        action: Guarded,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let account = self.session.account.clone();
+        let task = cx.background_spawn(async move { session::verify_master_password(&account, &password) });
+        cx.spawn_in(window, async move |this, cx| {
+            let ok = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if ok {
+                    window.close_dialog(cx);
+                    this.reprompt_passed.insert(item_id.clone());
+                    this.perform(item_id, action, window, cx);
+                } else {
+                    window.push_notification(Notification::error("Wrong master password."), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn perform(&mut self, item_id: String, action: Guarded, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            Guarded::Reveal(key) => {
+                if !self.revealed.remove(&key) {
+                    self.revealed.insert(key);
+                }
+                cx.notify();
+            }
+            Guarded::Copy { label, value } => copy_value(&label, &value, true, window, cx),
+            Guarded::Edit => {
+                if let Some(item) = self.session.vault.item(&item_id) {
+                    let draft = ItemDraft::from_item(item);
+                    self.open_editor(draft, window, cx);
+                }
+            }
+        }
+    }
+
+    fn counts(&self) -> impl Fn(&Filter) -> usize + '_ {
+        move |f: &Filter| {
+            self.session
+                .vault
+                .items
+                .iter()
+                .filter(|item| {
+                    if *f == Filter::Trash {
+                        return item.deleted;
+                    }
+                    !item.deleted
+                        && match f {
+                            Filter::All | Filter::Trash => true,
+                            Filter::Favorites => item.favorite,
+                            Filter::Kind(k) => item.kind == *k,
+                            Filter::Folder(id) => item.org_id.is_none() && item.folder_id == *id,
+                            Filter::Collection(c) => item.collection_ids.contains(c),
+                        }
+                })
+                .count()
+        }
+    }
+
+    // MARK: sidebar
+
+    fn nav_row(&self, nav: Nav, trailing: Option<AnyElement>, cx: &mut Context<Self>) -> impl IntoElement {
+        let Nav { id, ico, label, count, filter } = nav;
+        let theme = cx.theme();
+        let active = self.filter == filter;
+        let has_trailing = trailing.is_some();
+        h_flex()
+            .id(id.clone())
+            .group(id.clone())
+            .relative()
+            .h(px(30.))
+            .px_2()
+            .gap_2()
+            .rounded(theme.radius)
+            .cursor_pointer()
+            .text_sm()
+            .when(active, |el| el.bg(theme.sidebar_accent).text_color(theme.sidebar_accent_foreground))
+            .when(!active, |el| el.text_color(theme.muted_foreground).hover(|s| s.bg(theme.list_hover)))
+            .child(icon(ico).size(px(15.)).text_color(if active { theme.primary } else { theme.muted_foreground }))
+            .child(div().flex_1().truncate().when(active, |d| d.text_color(theme.foreground)).child(label))
+            .when(count > 0, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .when(has_trailing, |d| d.group_hover(id.clone(), |s| s.opacity(0.)))
+                        .child(count.to_string()),
+                )
+            })
+            .when_some(trailing, |el, trailing| {
+                el.child(
+                    div()
+                        .absolute()
+                        .right(px(2.))
+                        .top(px(3.))
+                        .opacity(0.)
+                        .group_hover(id.clone(), |s| s.opacity(1.))
+                        .child(trailing),
+                )
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_filter(filter.clone(), cx)))
+    }
+
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.counts();
+        let counts: Vec<(Filter, usize)> = {
+            let mut v = vec![Filter::All, Filter::Favorites, Filter::Trash, Filter::Folder(None)];
+            v.extend(ItemKind::ALL.iter().map(|k| Filter::Kind(*k)));
+            v.extend(self.session.vault.folders.iter().map(|f| Filter::Folder(Some(f.id.clone()))));
+            v.extend(self.session.vault.collections.iter().map(|c| Filter::Collection(c.id.clone())));
+            v.into_iter()
+                .map(|f| {
+                    let n = count(&f);
+                    (f, n)
+                })
+                .collect()
+        };
+        let n = |f: &Filter| counts.iter().find(|(x, _)| x == f).map_or(0, |(_, n)| *n);
+
+        let folders = self.session.vault.folders.clone();
+        let collections = self.session.vault.collections.clone();
+        let orgs = self.session.vault.organizations.clone();
+        let unfiled = n(&Filter::Folder(None));
+        let gap = || div().h_4();
+
+        let mut nav = v_flex()
+            .gap_0p5()
+            .child(self.nav_row(Nav::new("nav-all", Ico::Vault, "All items", n(&Filter::All), Filter::All), None, cx))
+            .child(self.nav_row(
+                Nav::new("nav-fav", Ico::Star, "Favorites", n(&Filter::Favorites), Filter::Favorites),
+                None,
+                cx,
+            ))
+            .child(gap());
+        for kind in ItemKind::ALL {
+            let f = Filter::Kind(kind);
+            let id = format!("nav-kind-{}", kind.code());
+            nav = nav.child(self.nav_row(Nav::new(id, kind_icon(kind), kind.plural(), n(&f), f), None, cx));
+        }
+        nav = nav.child(gap());
+        for folder in &folders {
+            let f = Filter::Folder(Some(folder.id.clone()));
+            let (fid, fname) = (folder.id.clone(), folder.name.clone());
+            let edit = btn(SharedString::from(format!("edit-folder-{}", folder.id)))
+                .ghost()
+                .xsmall()
+                .icon(icon(Ico::Pencil))
+                .tooltip("Edit folder")
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.open_folder_dialog(Some((fid.clone(), fname.clone())), window, cx)
+                }))
+                .into_any_element();
+            let id = format!("nav-folder-{}", folder.id);
+            nav = nav.child(self.nav_row(Nav::new(id, Ico::Folder, folder.name.clone(), n(&f), f), Some(edit), cx));
+        }
+        if unfiled > 0 && !folders.is_empty() {
+            nav = nav.child(self.nav_row(
+                Nav::new("nav-nofolder", Ico::FolderOpen, "No folder", unfiled, Filter::Folder(None)),
+                None,
+                cx,
+            ));
+        }
+        let theme = cx.theme();
+        nav = nav.child(
+            h_flex()
+                .id("new-folder")
+                .h(px(30.))
+                .px_2()
+                .gap_2()
+                .rounded(theme.radius)
+                .cursor_pointer()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .hover(|s| s.bg(theme.list_hover).text_color(theme.foreground))
+                .child(icon(Ico::Plus).size(px(15.)))
+                .child("New folder")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_folder_dialog(None, window, cx))),
+        );
+        if !collections.is_empty() {
+            nav = nav.child(gap());
+            for col in &collections {
+                let f = Filter::Collection(col.id.clone());
+                let label = if orgs.len() > 1 {
+                    let org = orgs.iter().find(|o| o.id == col.org_id).map_or("", |o| o.name.as_str());
+                    format!("{org} / {}", col.name)
+                } else {
+                    col.name.clone()
+                };
+                let id = format!("nav-col-{}", col.id);
+                nav = nav.child(self.nav_row(Nav::new(id, Ico::Inbox, label, n(&f), f), None, cx));
+            }
+        }
+        nav = nav.child(gap()).child(self.nav_row(
+            Nav::new("nav-trash", Ico::Trash, "Trash", n(&Filter::Trash), Filter::Trash),
+            None,
+            cx,
+        ));
+
+        let theme = cx.theme();
+        let (sync_color, sync_tip): (Hsla, SharedString) =
+            match (self.syncing, &self.sync_error, &self.session.account.last_sync) {
+                (true, _, _) => (theme.warning, "Syncing…".into()),
+                (false, Some(err), _) => (theme.danger, format!("Sync failed: {err} Click to retry.").into()),
+                (false, None, Some(ts)) => (theme.success, format!("Synced {}. Sync now (F5)", time_ago(ts)).into()),
+                (false, None, None) => (theme.muted_foreground, "Sync now (F5)".into()),
+            };
+        let settings_open = self.settings.is_some();
+        let update_ready = crate::updater::entity(cx).read(cx).available().is_some();
+        let sync_icon = icon(Ico::RefreshCw).size(px(15.)).text_color(sync_color);
+        let sync_icon: AnyElement = if self.syncing {
+            sync_icon
+                .with_animation("sync-spin", Animation::new(Duration::from_millis(900)).repeat(), |icon, delta| {
+                    icon.transform(Transformation::rotate(percentage(delta)))
+                })
+                .into_any_element()
+        } else {
+            sync_icon.into_any_element()
+        };
+
+        v_flex()
+            .w(px(SIDEBAR_W))
+            .h_full()
+            .flex_none()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.sidebar_border)
+            .child(
+                h_flex().px_4().h(px(60.)).child(
+                    div()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .truncate()
+                        .child(self.session.account.email.clone()),
+                ),
+            )
+            .child(div().id("sidebar-scroll").flex_1().overflow_y_scroll().px_2().pb_2().child(nav))
+            .child(
+                h_flex()
+                    .px_2()
+                    .h(px(48.))
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("sync")
+                            .size(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme.radius)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.list_hover))
+                            .tooltip(move |window, cx| Tooltip::new(sync_tip.clone()).build(window, cx))
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| this.sync_now(&SyncNow, window, cx)),
+                            )
+                            .child(sync_icon),
+                    )
+                    .child(
+                        btn("generator")
+                            .ghost()
+                            .small()
+                            .icon(icon(Ico::WandSparkles))
+                            .tooltip("Password generator")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_generator(window, cx))),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .child(
+                                btn("settings")
+                                    .ghost()
+                                    .small()
+                                    .icon(icon(Ico::Settings).when(settings_open, |i| i.text_color(theme.primary)))
+                                    .tooltip(match (settings_open, update_ready) {
+                                        (true, _) => "Close settings",
+                                        (false, true) => "Settings: an update is available",
+                                        (false, false) => "Settings",
+                                    })
+                                    .on_click(
+                                        cx.listener(|this, _: &ClickEvent, window, cx| this.open_settings(window, cx)),
+                                    ),
+                            )
+                            .when(update_ready, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(3.))
+                                        .right(px(3.))
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .bg(theme.primary),
+                                )
+                            }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        btn("lock")
+                            .ghost()
+                            .small()
+                            .icon(icon(Ico::Lock))
+                            .tooltip("Lock (Ctrl+L)")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.lock(window, cx))),
+                    ),
+            )
+    }
+
+    // MARK: list
+
+    fn render_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let count = self.visible.len();
+
+        let body: AnyElement =
+            if count == 0 {
+                let message: SharedString = if !self.query.is_empty() {
+                    format!("No items match “{}”.", self.query).into()
+                } else if self.filter == Filter::Trash {
+                    "Trash is empty.".into()
+                } else {
+                    "Nothing here yet.".into()
+                };
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(message)
+                    .when(self.query.is_empty() && self.filter != Filter::Trash, |el| {
+                        el.child(btn("empty-new").ghost().small().icon(icon(Ico::Plus)).label("New item").on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| this.new_item(&NewItem, window, cx)),
+                        ))
+                    })
+                    .into_any_element()
+            } else {
+                uniform_list(
+                    "items",
+                    count,
+                    cx.processor(|this, range: Range<usize>, _window, cx| this.render_rows(range, cx)),
+                )
+                .track_scroll(&self.list_scroll)
+                .flex_1()
+                .into_any_element()
+            };
+
+        v_flex()
+            .w(px(LIST_W))
+            .h_full()
+            .flex_none()
+            .border_r_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .px_3()
+                    .h(px(60.))
+                    .gap_2()
+                    .child(div().flex_1().child(
+                        field(&self.search).aria_label("Search").prefix(field_icon(Ico::Search, cx)).cleanable(true),
+                    ))
+                    .child(
+                        btn("new").primary().icon(icon(Ico::Plus)).tooltip("New item (Ctrl+N)").on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| this.new_item(&NewItem, window, cx)),
+                        ),
+                    ),
+            )
+            .child(body)
+    }
+    fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        range
+            .filter_map(|ix| {
+                let item = &self.session.vault.items[*self.visible.get(ix)?];
+                let id = item.id.clone();
+                let active = self.selected.as_deref() == Some(item.id.as_str());
+                let subtitle = item.subtitle();
+                Some(
+                    div()
+                        .w_full()
+                        .px_2()
+                        .child(
+                            h_flex()
+                                .id(SharedString::from(format!("row-{}", item.id)))
+                                .w_full()
+                                .h(px(ROW_H))
+                                .px_2()
+                                .gap_3()
+                                .rounded(theme.radius)
+                                .cursor_pointer()
+                                .when(active, |el| el.bg(theme.list_active))
+                                .when(!active, |el| el.hover(|s| s.bg(theme.list_hover)))
+                                .child(
+                                    div()
+                                        .size(px(32.))
+                                        .flex_none()
+                                        .rounded(px(8.))
+                                        .bg(if active { theme.primary.opacity(0.18) } else { theme.secondary })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(kind_icon(item.kind)).size(px(16.)).text_color(if active {
+                                            theme.primary
+                                        } else {
+                                            theme.muted_foreground
+                                        })),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div().text_sm().font_medium().truncate().child(item.name.clone()),
+                                                )
+                                                .when(item.favorite, |el| {
+                                                    el.child(
+                                                        icon(Ico::StarFill).size(px(11.)).text_color(theme.primary),
+                                                    )
+                                                })
+                                                .when(item.org_id.is_some(), |el| {
+                                                    el.child(
+                                                        icon(Ico::Inbox)
+                                                            .size(px(11.))
+                                                            .text_color(theme.muted_foreground),
+                                                    )
+                                                }),
+                                        )
+                                        .when(!subtitle.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .truncate()
+                                                    .child(subtitle),
+                                            )
+                                        }),
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.editor = None;
+                                    this.select(Some(id.clone()), cx);
+                                })),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    // MARK: detail
+
+    fn field_row(&self, item: &VaultItem, field: DetailField, cx: &mut Context<Self>) -> AnyElement {
+        let DetailField { key, label, value, secret, mono, lead } = field;
+        let theme = cx.theme();
+        let revealed = self.revealed.contains(&key);
+        let shown = if secret && !revealed { masked(&value) } else { value.clone() };
+        let can_copy = !(secret && !item.view_password);
+        let (reveal_id, copy_id) = (item.id.clone(), item.id.clone());
+        let (reveal_key, copy_label, copy_value_owned) = (key.clone(), label.to_string(), value.clone());
+
+        let value_el = div()
+            .flex_1()
+            .min_w_0()
+            .text_sm()
+            .when(mono || secret, |el| el.font_family(mono_font(cx)))
+            .when(secret && !revealed, |el| el.text_color(theme.muted_foreground))
+            .child(shown);
+        let actions = h_flex()
+            .gap_0p5()
+            .flex_none()
+            .when(secret && item.view_password, |el| {
+                el.child(
+                    btn(SharedString::from(format!("reveal-{key}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(icon(if revealed { Ico::EyeOff } else { Ico::Eye }))
+                        .tooltip(if revealed { "Hide" } else { "Show" })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.guarded(&reveal_id, Guarded::Reveal(reveal_key.clone()), window, cx)
+                        })),
+                )
+            })
+            .when(can_copy, |el| {
+                el.child(
+                    btn(SharedString::from(format!("copy-{key}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(icon(Ico::Copy))
+                        .tooltip(format!("Copy {}", copy_label.to_lowercase()))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            if secret {
+                                let action =
+                                    Guarded::Copy { label: copy_label.clone(), value: copy_value_owned.clone() };
+                                this.guarded(&copy_id, action, window, cx);
+                            } else {
+                                copy_value(&copy_label, &copy_value_owned, false, window, cx);
+                            }
+                        })),
+                )
+            });
+
+        match lead {
+            Some(ico) => h_flex()
+                .px_4()
+                .py_2p5()
+                .gap_3()
+                .items_start()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("lead-{key}")))
+                        .pt_0p5()
+                        .child(field_icon(ico, cx))
+                        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx)),
+                )
+                .child(value_el)
+                .child(actions)
+                .into_any_element(),
+            None => v_flex()
+                .px_4()
+                .py_2p5()
+                .gap_0p5()
+                .child(div().text_xs().text_color(theme.muted_foreground).child(label))
+                .child(h_flex().gap_2().items_start().child(value_el).child(actions))
+                .into_any_element(),
+        }
+    }
+
+    fn group(children: Vec<AnyElement>, cx: &App) -> Option<AnyElement> {
+        if children.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let mut el = v_flex().rounded(theme.radius_lg).bg(theme.popover);
+        for (i, child) in children.into_iter().enumerate() {
+            el = el.child(div().when(i > 0, |d| d.border_t_1().border_color(theme.background)).child(child));
+        }
+        Some(el.into_any_element())
+    }
+
+    fn render_totp(&self, item: &VaultItem, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let secret = item.value("totp").to_string();
+        let lead = div()
+            .id("lead-totp")
+            .child(field_icon(Ico::Timer, cx))
+            .tooltip(|window, cx| Tooltip::new("Verification code").build(window, cx));
+        match totp::generate_now(&secret) {
+            Ok(code) => {
+                let fraction = code.remaining as f32 / code.period as f32;
+                let urgent = code.remaining <= 5;
+                let (copy_id, copy_code) = (item.id.clone(), code.code.clone());
+                h_flex()
+                    .px_4()
+                    .py_2p5()
+                    .gap_3()
+                    .child(lead)
+                    .child(div().text_lg().font_family(mono_font(cx)).font_medium().child(group_code(&code.code)))
+                    .child(div().w(px(48.)).h(px(3.)).rounded_full().bg(theme.secondary).child(
+                        div().h_full().rounded_full().w(relative(fraction)).bg(if urgent {
+                            theme.danger
+                        } else {
+                            theme.primary
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(if urgent { theme.danger } else { theme.muted_foreground })
+                            .child(format!("{}s", code.remaining)),
+                    )
+                    .child(
+                        btn("copy-totp")
+                            .ghost()
+                            .xsmall()
+                            .icon(icon(Ico::Copy))
+                            .tooltip("Copy verification code")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                let action =
+                                    Guarded::Copy { label: "Verification code".into(), value: copy_code.clone() };
+                                this.guarded(&copy_id, action, window, cx)
+                            })),
+                    )
+                    .into_any_element()
+            }
+            Err(e) => h_flex()
+                .px_4()
+                .py_2p5()
+                .gap_3()
+                .child(lead)
+                .child(div().text_sm().text_color(theme.danger).child(e.to_string()))
+                .into_any_element(),
+        }
+    }
+
+    fn render_detail(&mut self, item: VaultItem, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let mut groups: Vec<AnyElement> = Vec::new();
+
+        let mut primary = Vec::new();
+        for spec in item.kind.fields() {
+            let value = item.value(spec.key).to_string();
+            if value.is_empty() || spec.key == "totp" {
+                continue;
+            }
+            let lead = match (item.kind, spec.key) {
+                (ItemKind::Login, "username") => Some(Ico::User),
+                (ItemKind::Login, "password") => Some(Ico::KeyRound),
+                _ => None,
+            };
+            let field = DetailField {
+                key: spec.key.to_string(),
+                label: spec.label.into(),
+                value,
+                secret: spec.secret,
+                mono: spec.multiline,
+                lead,
+            };
+            primary.push(self.field_row(&item, field, cx));
+        }
+        if !item.value("totp").is_empty() {
+            primary.push(self.render_totp(&item, cx));
+        }
+        groups.extend(Self::group(primary, cx));
+
+        let uris: Vec<AnyElement> = item
+            .uris
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| !u.uri.is_empty())
+            .map(|(i, u)| {
+                let (uri_copy, uri_open) = (u.uri.clone(), launch_url(&u.uri));
+                let link = div()
+                    .id(SharedString::from(format!("uri-{i}")))
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .truncate()
+                    .child(u.uri.clone())
+                    .when_some(uri_open, |el, url| {
+                        el.cursor_pointer()
+                            .hover(|s| s.text_color(theme.primary))
+                            .tooltip(|window, cx| Tooltip::new("Open in browser").build(window, cx))
+                            .on_click(move |_, _, cx| cx.open_url(&url))
+                    });
+                h_flex()
+                    .px_4()
+                    .py_2p5()
+                    .gap_3()
+                    .child(field_icon(Ico::Globe, cx))
+                    .child(link)
+                    .child(
+                        btn(SharedString::from(format!("copy-uri-{i}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(icon(Ico::Copy))
+                            .tooltip("Copy website")
+                            .on_click(move |_, window, cx| copy_value("Website", &uri_copy, false, window, cx)),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        groups.extend(Self::group(uris, cx));
+
+        let custom: Vec<AnyElement> = item
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let label: SharedString = if f.name.is_empty() { "Custom field".into() } else { f.name.clone().into() };
+                let value =
+                    if f.kind == CustomFieldKind::Linked { "Linked field".to_string() } else { f.value.clone() };
+                let secret = f.kind == CustomFieldKind::Hidden;
+                let field = DetailField { key: format!("field-{i}"), label, value, secret, mono: false, lead: None };
+                self.field_row(&item, field, cx)
+            })
+            .collect();
+        groups.extend(Self::group(custom, cx));
+
+        if !item.notes.is_empty() {
+            let field = DetailField {
+                key: "notes".into(),
+                label: "Notes".into(),
+                value: item.notes.clone(),
+                secret: false,
+                mono: false,
+                lead: Some(Ico::StickyNote),
+            };
+            let note = self.field_row(&item, field, cx);
+            groups.extend(Self::group(vec![note], cx));
+        }
+
+        let history: Vec<AnyElement> = item
+            .password_history
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                let label: SharedString = if h.last_used.is_empty() {
+                    "Previous password".into()
+                } else {
+                    format!("Used until {}", format_date(&h.last_used)).into()
+                };
+                let field = DetailField {
+                    key: format!("history-{i}"),
+                    label,
+                    value: h.password.clone(),
+                    secret: true,
+                    mono: true,
+                    lead: None,
+                };
+                self.field_row(&item, field, cx)
+            })
+            .collect();
+        groups.extend(Self::group(history, cx));
+
+        let mut meta: Vec<String> = Vec::new();
+        if !item.revision_date.is_empty() {
+            meta.push(format!("Updated {}", format_date(&item.revision_date)));
+        }
+        if item.passkey_count > 0 {
+            meta.push("Has a passkey".into());
+        }
+        if item.attachment_count > 0 {
+            meta.push(format!("{} attachment(s), managed in the web vault", item.attachment_count));
+        }
+
+        let location: Option<String> = match (&item.org_id, &item.folder_id) {
+            (Some(org), _) => self.session.vault.org_name(org).map(String::from),
+            (None, Some(folder)) => self.session.vault.folder_name(folder).map(String::from),
+            _ => None,
+        };
+
+        let id = item.id.clone();
+        let actions = if item.deleted {
+            let (restore_id, delete_id, delete_name) = (id.clone(), id.clone(), item.name.clone());
+            h_flex()
+                .gap_2()
+                .child(
+                    btn("restore")
+                        .ghost()
+                        .small()
+                        .icon(icon(Ico::ArchiveRestore))
+                        .label("Restore")
+                        .disabled(!item.editable)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.restore(restore_id.clone(), window, cx)
+                        })),
+                )
+                .child(
+                    btn("delete-forever").danger().small().label("Delete forever").disabled(!item.editable).on_click(
+                        cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.confirm_delete_forever(delete_id.clone(), delete_name.clone(), window, cx)
+                        }),
+                    ),
+                )
+        } else {
+            let (fav_id, edit_id, trash_id) = (id.clone(), id.clone(), id.clone());
+            h_flex()
+                .gap_1()
+                .child(
+                    btn("favorite")
+                        .ghost()
+                        .small()
+                        .icon(
+                            icon(if item.favorite { Ico::StarFill } else { Ico::Star })
+                                .when(item.favorite, |i| i.text_color(theme.primary)),
+                        )
+                        .tooltip(if item.favorite { "Remove from favorites" } else { "Add to favorites" })
+                        .disabled(!item.editable || item.decrypt_failed)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.toggle_favorite(fav_id.clone(), window, cx)
+                        })),
+                )
+                .child(
+                    btn("trash")
+                        .ghost()
+                        .small()
+                        .icon(icon(Ico::Trash))
+                        .tooltip("Move to trash")
+                        .disabled(!item.editable)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.move_to_trash(trash_id.clone(), window, cx)
+                        })),
+                )
+                .child(
+                    btn("edit")
+                        .ghost()
+                        .small()
+                        .icon(icon(Ico::Pencil))
+                        .label("Edit")
+                        .disabled(!item.editable || item.decrypt_failed)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.guarded(&edit_id, Guarded::Edit, window, cx)
+                        })),
+                )
+        };
+        let protected = item.reprompt && !self.reprompt_passed.contains(&item.id);
+
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .px_6()
+                    .h(px(72.))
+                    .gap_3()
+                    .flex_none()
+                    .child(
+                        div()
+                            .size(px(40.))
+                            .flex_none()
+                            .rounded(px(10.))
+                            .bg(theme.secondary)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(kind_icon(item.kind)).size(px(20.)).text_color(theme.muted_foreground)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(div().text_lg().font_semibold().truncate().child(item.name.clone()))
+                                    .when(protected, |el| {
+                                        el.child(div().id("protected").child(field_icon(Ico::ShieldCheck, cx)).tooltip(
+                                            |window, cx| {
+                                                Tooltip::new("Asks for your master password before showing secrets")
+                                                    .build(window, cx)
+                                            },
+                                        ))
+                                    }),
+                            )
+                            .when_some(location, |el, loc| {
+                                el.child(div().text_xs().text_color(theme.muted_foreground).child(loc))
+                            }),
+                    )
+                    .child(actions),
+            )
+            .child(
+                div().id("detail-scroll").flex_1().overflow_y_scroll().child(
+                    v_flex()
+                        .px_6()
+                        .pt_2()
+                        .pb_6()
+                        .gap_3()
+                        .max_w(px(760.))
+                        .when(item.decrypt_failed, |el| {
+                            el.child(error_text(
+                                "Some fields could not be decrypted, so editing is turned off for this item.",
+                                cx,
+                            ))
+                        })
+                        .children(groups)
+                        .when(!meta.is_empty(), |el| {
+                            el.child(
+                                v_flex()
+                                    .pt_1()
+                                    .px_1()
+                                    .gap_0p5()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .children(meta),
+                            )
+                        }),
+                ),
+            )
+    }
+
+    fn render_empty_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let empty = self.session.vault.items.iter().all(|i| i.deleted);
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .child(icon(Ico::Vault).size(px(48.)).text_color(theme.secondary))
+            .when(empty, |el| {
+                el.child(
+                    btn("first-item")
+                        .primary()
+                        .icon(icon(Ico::Plus))
+                        .label("New item")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.new_item(&NewItem, window, cx))),
+                )
+            })
+    }
+}
+impl Focusable for VaultView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for VaultView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = h_flex()
+            .size_full()
+            .track_focus(&self.focus)
+            .key_context("VaultView")
+            .on_action(
+                cx.listener(|this, _: &FocusSearch, window, cx| this.search.update(cx, |s, cx| s.focus(window, cx))),
+            )
+            .on_action(cx.listener(Self::new_item))
+            .on_action(cx.listener(Self::sync_now))
+            .child(self.render_sidebar(cx));
+
+        if let Some(page) = self.settings.clone() {
+            return root.child(div().flex_1().h_full().min_w_0().child(page));
+        }
+
+        let detail: AnyElement = if let Some(editor) = &self.editor {
+            editor.clone().into_any_element()
+        } else if let Some(item) = self.selected_item().cloned() {
+            self.render_detail(item, cx).into_any_element()
+        } else {
+            self.render_empty_detail(cx).into_any_element()
+        };
+        root.child(self.render_list(cx)).child(div().flex_1().h_full().min_w_0().child(detail))
+    }
+}

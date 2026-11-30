@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      # Compiled into the app so it knows where to look for updates and which key signs them.
+      VAULTDESK_UPDATE_REPO: ${{ github.repository }}
+      VAULTDESK_UPDATE_PUBKEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check the tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object name -eq "vault-desk").version
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "Tag ${{ github.ref_name }} does not match the Cargo.toml version $version. Bump the version, then tag again."
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Check the update signing setup
+        shell: bash
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then echo "::error::Add the UPDATE_SIGNING_KEY secret (see scripts/new-update-key.ps1)."; exit 1; fi
+          if [ -z "$VAULTDESK_UPDATE_PUBKEY" ]; then echo "::error::Add the UPDATE_PUBLIC_KEY repository variable (see scripts/new-update-key.ps1)."; exit 1; fi
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/update-key.pem"
+          derived=$(openssl pkey -in "$RUNNER_TEMP/update-key.pem" -pubout -outform DER | tail -c 32 | base64 -w0)
+          rm "$RUNNER_TEMP/update-key.pem"
+          if [ "$derived" != "$VAULTDESK_UPDATE_PUBKEY" ]; then echo "::error::UPDATE_PUBLIC_KEY does not match UPDATE_SIGNING_KEY."; exit 1; fi
+
+      - name: Test
+        run: cargo test -p vault-desk-core
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build the installer
+        shell: pwsh
+        run: ./scripts/build-installer.ps1
+
+      - name: Sign the installer
+        shell: bash
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          installer="dist/VaultDesk-${VERSION}-setup-x64.exe"
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/update-key.pem"
+          openssl pkeyutl -sign -inkey "$RUNNER_TEMP/update-key.pem" -rawin -in "$installer" -out "$RUNNER_TEMP/installer.sig"
+          rm "$RUNNER_TEMP/update-key.pem"
+          base64 -w0 "$RUNNER_TEMP/installer.sig" > "$installer.sig"
+          sha256sum "$installer" | cut -d' ' -f1 > "$installer.sha256"
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/VaultDesk-${{ env.VERSION }}-setup-x64.exe
+            dist/VaultDesk-${{ env.VERSION }}-setup-x64.exe.sig
+            dist/VaultDesk-${{ env.VERSION }}-setup-x64.exe.sha256

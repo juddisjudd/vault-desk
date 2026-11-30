@@ -1,0 +1,786 @@
+use gpui_kit::component::button::{ButtonVariant, ButtonVariants};
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme, Disableable, Sizable, StyledExt, WindowExt, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use vault_desk_core::api::{ApiClient, Header, ServerInfo};
+use vault_desk_core::store::ThemePreference;
+use vault_desk_core::transfer::ExportFormat;
+
+use crate::platform;
+use crate::ui::{Ico, btn, error_text, field, field_icon, icon, time_ago, vaultwarden_mark};
+use crate::updater::{self, UpdateStatus, Updater};
+use crate::{state, theme};
+
+gpui_kit::actions!(settings_page, [CloseSettings]);
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", CloseSettings, Some("SettingsPage"))]);
+}
+
+const CF_ID: &str = "CF-Access-Client-Id";
+const CF_SECRET: &str = "CF-Access-Client-Secret";
+
+const LOCK_CHOICES: [(u32, &str); 6] =
+    [(1, "1 min"), (5, "5 min"), (15, "15 min"), (30, "30 min"), (60, "1 hour"), (0, "Never")];
+const CLIPBOARD_CHOICES: [(u32, &str); 5] = [(10, "10 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (0, "Never")];
+const THEME_CHOICES: [(ThemePreference, &str); 3] =
+    [(ThemePreference::System, "System"), (ThemePreference::Light, "Light"), (ThemePreference::Dark, "Dark")];
+
+const FORMAT_CHOICES: [(ExportFormat, &str); 3] =
+    [(ExportFormat::EncryptedJson, "Encrypted JSON"), (ExportFormat::Json, "JSON"), (ExportFormat::Csv, "CSV")];
+
+pub enum SettingsEvent {
+    Close,
+    Logout,
+    SyncNow,
+    SaveConnection(Vec<Header>),
+    Export { format: ExportFormat, file_password: Option<String>, master_password: String },
+    ImportPick,
+    ImportPassword(String),
+    ImportConfirm,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum ExportUi {
+    Closed,
+    Open,
+    Working,
+    Done(SharedString),
+    Error(SharedString),
+}
+
+#[derive(Clone, PartialEq)]
+pub enum ImportUi {
+    Idle,
+    Reading,
+    NeedsPassword(Option<SharedString>),
+    Ready { items: usize, folders: usize, skipped: usize },
+    Importing,
+    Done(SharedString),
+    Error(SharedString),
+}
+
+pub struct SettingsPage {
+    email: String,
+    server: String,
+    last_sync: Option<String>,
+    cf_id: Entity<InputState>,
+    cf_secret: Entity<InputState>,
+    autostart: bool,
+    connection_saved: bool,
+    server_info: Option<ServerInfo>,
+    error: Option<SharedString>,
+    focus: FocusHandle,
+    export_ui: ExportUi,
+    export_format: ExportFormat,
+    export_password: Entity<InputState>,
+    export_confirm: Entity<InputState>,
+    master_password: Entity<InputState>,
+    import_ui: ImportUi,
+    import_password: Entity<InputState>,
+    updater: Entity<Updater>,
+    _fetch: Task<()>,
+    _updater_sub: Subscription,
+}
+
+impl EventEmitter<SettingsEvent> for SettingsPage {}
+
+impl Focusable for SettingsPage {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl SettingsPage {
+    pub fn new(
+        email: String,
+        server: String,
+        last_sync: Option<String>,
+        api: ApiClient,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let task = cx.background_spawn(async move { api.server_info() });
+        let fetch = cx.spawn(async move |this, cx| {
+            if let Ok(info) = task.await {
+                let _ = this.update(cx, |page, cx| {
+                    page.server_info = Some(info);
+                    cx.notify();
+                });
+            }
+        });
+        let headers = state::store(cx).load_headers();
+        let value = |name: &str| {
+            headers.iter().find(|h| h.name.eq_ignore_ascii_case(name)).map(|h| h.value.clone()).unwrap_or_default()
+        };
+        let (id, secret) = (value(CF_ID), value(CF_SECRET));
+        let cf_id = cx.new(|cx| InputState::new(window, cx).placeholder("Client ID").default_value(id));
+        let cf_secret =
+            cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Client secret").default_value(secret));
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let masked = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(placeholder))
+        };
+        let export_password = masked("File password", window, cx);
+        let export_confirm = masked("Confirm file password", window, cx);
+        let master_password = masked("Master password", window, cx);
+        let import_password = masked("File password", window, cx);
+        let updater = updater::entity(cx);
+        let updater_sub = cx.observe(&updater, |_, _, cx| cx.notify());
+        Self {
+            email,
+            server,
+            last_sync,
+            cf_id,
+            cf_secret,
+            autostart: platform::autostart_enabled(),
+            connection_saved: false,
+            server_info: None,
+            error: None,
+            focus,
+            export_ui: ExportUi::Closed,
+            export_format: ExportFormat::EncryptedJson,
+            export_password,
+            export_confirm,
+            master_password,
+            import_ui: ImportUi::Idle,
+            import_password,
+            updater,
+            _fetch: fetch,
+            _updater_sub: updater_sub,
+        }
+    }
+
+    pub fn set_last_sync(&mut self, last_sync: Option<String>, cx: &mut Context<Self>) {
+        self.last_sync = last_sync;
+        cx.notify();
+    }
+
+    pub fn connection_saved(&mut self, cx: &mut Context<Self>) {
+        self.connection_saved = true;
+        cx.notify();
+    }
+
+    fn set_autostart(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let hidden = state::settings(cx).start_hidden;
+        self.error =
+            platform::set_autostart(enabled, hidden).err().map(|e| format!("Could not change startup: {e}").into());
+        self.autostart = platform::autostart_enabled();
+        cx.notify();
+    }
+
+    fn save_connection(&mut self, cx: &mut Context<Self>) {
+        let id = self.cf_id.read(cx).value().trim().to_string();
+        let secret = self.cf_secret.read(cx).value().trim().to_string();
+        let headers = if id.is_empty() && secret.is_empty() {
+            Vec::new()
+        } else {
+            vec![Header { name: CF_ID.into(), value: id }, Header { name: CF_SECRET.into(), value: secret }]
+        };
+        self.connection_saved = false;
+        cx.emit(SettingsEvent::SaveConnection(headers));
+    }
+
+    fn confirm_logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let page = page.clone();
+            alert
+                .title("Log out?")
+                .description("This removes the saved copy of your vault from this computer.")
+                .confirm()
+                .ok_text("Log out")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, _, cx| {
+                    let _ = page.update(cx, |_, cx| cx.emit(SettingsEvent::Logout));
+                    true
+                })
+                .on_cancel(|_, _, _| true)
+        });
+    }
+
+    pub fn set_export_ui(&mut self, ui: ExportUi, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(ui, ExportUi::Done(_)) {
+            for input in [&self.export_password, &self.export_confirm, &self.master_password] {
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+            }
+        }
+        self.export_ui = ui;
+        cx.notify();
+    }
+
+    pub fn set_import_ui(&mut self, ui: ImportUi, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(ui, ImportUi::NeedsPassword(_)) {
+            self.import_password.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.focus(window, cx);
+            });
+        }
+        self.import_ui = ui;
+        cx.notify();
+    }
+
+    fn start_export(&mut self, cx: &mut Context<Self>) {
+        let master = self.master_password.read(cx).value().to_string();
+        let file_password = match self.export_format {
+            ExportFormat::EncryptedJson => {
+                let pw = self.export_password.read(cx).value().to_string();
+                if pw.is_empty() {
+                    self.export_ui = ExportUi::Error("Choose a password for the file.".into());
+                    cx.notify();
+                    return;
+                }
+                if pw != *self.export_confirm.read(cx).value() {
+                    self.export_ui = ExportUi::Error("The file passwords don't match.".into());
+                    cx.notify();
+                    return;
+                }
+                Some(pw)
+            }
+            _ => None,
+        };
+        if master.is_empty() {
+            self.export_ui = ExportUi::Error("Enter your master password to export.".into());
+            cx.notify();
+            return;
+        }
+        self.export_ui = ExportUi::Working;
+        cx.notify();
+        cx.emit(SettingsEvent::Export { format: self.export_format, file_password, master_password: master });
+    }
+
+    fn render_export(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let open = matches!(self.export_ui, ExportUi::Open | ExportUi::Working | ExportUi::Error(_));
+        let detail: SharedString = match &self.export_ui {
+            ExportUi::Done(msg) => msg.clone(),
+            _ => "Your personal items. Organization items are not included.".into(),
+        };
+        let header = h_flex()
+            .gap_4()
+            .child(
+                v_flex().flex_1().min_w_0().gap_0p5().child(div().text_sm().child("Export vault")).child(
+                    div()
+                        .text_xs()
+                        .text_color(if matches!(self.export_ui, ExportUi::Done(_)) {
+                            theme.success
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(detail),
+                ),
+            )
+            .child(
+                btn("toggle-export")
+                    .ghost()
+                    .small()
+                    .label(if open { "Cancel" } else { "Export…" })
+                    .disabled(self.export_ui == ExportUi::Working)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.export_ui = if open { ExportUi::Closed } else { ExportUi::Open };
+                        cx.notify();
+                    })),
+            );
+        if !open {
+            return v_flex().px_4().py_3().child(header).into_any_element();
+        }
+        let format = self.export_format;
+        let formats = h_flex().gap_1().children(FORMAT_CHOICES.iter().enumerate().map(|(i, &(value, label))| {
+            let active = value == format;
+            btn(SharedString::from(format!("format-{i}")))
+                .small()
+                .label(label)
+                .when(active, |b| b.primary())
+                .when(!active, |b| b.ghost())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.export_format = value;
+                    if matches!(this.export_ui, ExportUi::Error(_)) {
+                        this.export_ui = ExportUi::Open;
+                    }
+                    cx.notify();
+                }))
+        }));
+        let warning: Option<&str> = match format {
+            ExportFormat::EncryptedJson => None,
+            ExportFormat::Json => Some("Anyone who opens this file can read every password."),
+            ExportFormat::Csv => {
+                Some("Anyone who opens this file can read every password. CSV holds logins and notes only.")
+            }
+        };
+        v_flex()
+            .px_4()
+            .py_3()
+            .gap_3()
+            .child(header)
+            .child(formats)
+            .when(format == ExportFormat::EncryptedJson, |el| {
+                el.child(field(&self.export_password).aria_label("File password").mask_toggle())
+                    .child(field(&self.export_confirm).aria_label("Confirm file password").mask_toggle())
+            })
+            .children(warning.map(|w| div().text_xs().text_color(theme.warning).child(w)))
+            .child(field(&self.master_password).aria_label("Master password").prefix(field_icon(Ico::Lock, cx)))
+            .when_some(
+                match &self.export_ui {
+                    ExportUi::Error(e) => Some(e.clone()),
+                    _ => None,
+                },
+                |el, e| el.child(error_text(e, cx)),
+            )
+            .child(
+                h_flex().justify_end().child(
+                    btn("do-export")
+                        .primary()
+                        .small()
+                        .label("Export")
+                        .loading(self.export_ui == ExportUi::Working)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_export(cx))),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn render_import(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let busy = matches!(self.import_ui, ImportUi::Reading | ImportUi::Importing);
+        let (detail, detail_color): (SharedString, Hsla) = match &self.import_ui {
+            ImportUi::Reading => ("Reading the file…".into(), theme.muted_foreground),
+            ImportUi::Done(msg) => (msg.clone(), theme.success),
+            ImportUi::Error(msg) => (msg.clone(), theme.danger),
+            _ => (
+                "Bitwarden JSON or CSV, or a password CSV from Chrome, Edge or Firefox.".into(),
+                theme.muted_foreground,
+            ),
+        };
+        let mut body = v_flex().px_4().py_3().gap_3().child(
+            h_flex()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(div().text_sm().child("Import"))
+                        .child(div().text_xs().text_color(detail_color).child(detail)),
+                )
+                .child(
+                    btn("pick-import")
+                        .ghost()
+                        .small()
+                        .label("Choose file…")
+                        .disabled(busy)
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::ImportPick))),
+                ),
+        );
+        match self.import_ui.clone() {
+            ImportUi::NeedsPassword(error) => {
+                body = body
+                    .child(div().text_xs().text_color(theme.muted_foreground).child("This file is password protected."))
+                    .child(field(&self.import_password).aria_label("File password").mask_toggle())
+                    .children(error.map(|e| error_text(e, cx)))
+                    .child(h_flex().justify_end().child(
+                        btn("import-unlock").primary().small().label("Continue").on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                let pw = this.import_password.read(cx).value().to_string();
+                                cx.emit(SettingsEvent::ImportPassword(pw));
+                            },
+                        )),
+                    ));
+            }
+            ImportUi::Ready { items, folders, skipped } => {
+                let mut summary = format!("Found {items} items");
+                if folders > 0 {
+                    summary.push_str(&format!(" and {folders} folders"));
+                }
+                summary.push('.');
+                if skipped > 0 {
+                    summary.push_str(&format!(" {skipped} unsupported entries will be skipped."));
+                }
+                body = body.child(div().text_sm().child(summary)).child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(btn("import-cancel").ghost().small().label("Cancel").on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.import_ui = ImportUi::Idle;
+                                cx.notify();
+                            },
+                        )))
+                        .child(
+                            btn("import-go")
+                                .primary()
+                                .small()
+                                .label(format!("Import {items} items"))
+                                .disabled(items == 0)
+                                .on_click(
+                                    cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::ImportConfirm)),
+                                ),
+                        ),
+                );
+            }
+            ImportUi::Importing => {
+                body = body.child(
+                    h_flex().justify_end().child(btn("import-busy").primary().small().label("Importing").loading(true)),
+                );
+            }
+            _ => {}
+        }
+        body.into_any_element()
+    }
+
+    fn render_about(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        let status = self.updater.read(cx).status.clone();
+        let (detail, color): (SharedString, Hsla) = match &status {
+            UpdateStatus::Disabled => {
+                ("Automatic updates are not set up for this build.".into(), theme.muted_foreground)
+            }
+            UpdateStatus::Idle => ("".into(), theme.muted_foreground),
+            UpdateStatus::Checking => ("Checking for updates…".into(), theme.muted_foreground),
+            UpdateStatus::UpToDate => ("You have the latest version.".into(), theme.muted_foreground),
+            UpdateStatus::Available(r) => (format!("Version {} is available.", r.version).into(), theme.primary),
+            UpdateStatus::Installing(r) => (
+                format!("Downloading and verifying {}… VaultDesk restarts when it is done.", r.version).into(),
+                theme.primary,
+            ),
+            UpdateStatus::Failed(e) => (format!("Update failed: {e}").into(), theme.danger),
+        };
+        let updater = self.updater.clone();
+        let controls: AnyElement = match &status {
+            UpdateStatus::Available(release) => {
+                let page = release.page_url.clone();
+                let installer = updater.clone();
+                h_flex()
+                    .gap_2()
+                    .when(!page.is_empty(), |el| {
+                        el.child(
+                            btn("release-notes")
+                                .ghost()
+                                .small()
+                                .label("Release notes")
+                                .on_click(move |_, _, cx| cx.open_url(&page)),
+                        )
+                    })
+                    .child(
+                        btn("install-update")
+                            .primary()
+                            .small()
+                            .label("Install and restart")
+                            .on_click(move |_, _, cx| installer.update(cx, |u, cx| u.install(cx))),
+                    )
+                    .into_any_element()
+            }
+            UpdateStatus::Disabled => div().into_any_element(),
+            _ => btn("check-update")
+                .ghost()
+                .small()
+                .label("Check now")
+                .loading(matches!(status, UpdateStatus::Checking | UpdateStatus::Installing(_)))
+                .on_click(move |_, _, cx| updater.update(cx, |u, cx| u.check(cx)))
+                .into_any_element(),
+        };
+        let version_row = h_flex()
+            .px_4()
+            .py_3()
+            .gap_4()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().text_sm().child(format!("VaultDesk {}", env!("CARGO_PKG_VERSION"))))
+                    .when(!detail.is_empty(), |el| el.child(div().text_xs().text_color(color).child(detail))),
+            )
+            .child(controls)
+            .into_any_element();
+        let mut rows = vec![version_row];
+        if !matches!(status, UpdateStatus::Disabled) {
+            let auto = Self::toggle("auto-update", state::settings(cx).check_for_updates, false, cx, |_, v, _, cx| {
+                state::update_settings(cx, |s| s.check_for_updates = v)
+            });
+            rows.push(row("Check for updates automatically", None, auto, cx));
+        }
+        let data_dir = state::store(cx).dir().to_path_buf();
+        let open_folder = btn("open-data")
+            .ghost()
+            .small()
+            .label("Open")
+            .on_click(move |_, _, cx| platform::open_folder(&data_dir, cx));
+        rows.push(row("Data folder", None, open_folder, cx));
+        rows
+    }
+
+    fn render_server_row(&self, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let (mark, name): (AnyElement, SharedString) = match &self.server_info {
+            Some(info) if info.is_vaultwarden() => (
+                vaultwarden_mark(18., theme.primary).into_any_element(),
+                info.label().unwrap_or_else(|| "Vaultwarden".into()).into(),
+            ),
+            Some(info) => {
+                (field_icon(Ico::Server, cx).into_any_element(), info.label().unwrap_or_else(|| "Server".into()).into())
+            }
+            None => (field_icon(Ico::Server, cx).into_any_element(), "Server".into()),
+        };
+        h_flex()
+            .px_4()
+            .py_3()
+            .gap_3()
+            .child(mark)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().text_sm().child(name))
+                    .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(self.server.clone())),
+            )
+            .into_any_element()
+    }
+
+    fn toggle(
+        id: &'static str,
+        checked: bool,
+        disabled: bool,
+        cx: &mut Context<Self>,
+        on_change: impl Fn(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        Switch::new(id)
+            .checked(checked)
+            .disabled(disabled)
+            .when(!disabled, |s| s.cursor_pointer())
+            .on_click(cx.listener(move |this, value: &bool, window, cx| {
+                on_change(this, *value, window, cx);
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+}
+
+fn segmented<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    choices: &[(T, &'static str)],
+    current: T,
+    cx: &mut Context<SettingsPage>,
+    on_pick: fn(T, &mut Window, &mut App),
+) -> AnyElement {
+    h_flex()
+        .gap_1()
+        .flex_wrap()
+        .children(choices.iter().enumerate().map(|(i, &(value, label))| {
+            let active = value == current;
+            btn(SharedString::from(format!("{id}-{i}")))
+                .small()
+                .label(label)
+                .when(active, |b| b.primary())
+                .when(!active, |b| b.ghost())
+                .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                    on_pick(value, window, cx);
+                    cx.notify();
+                }))
+        }))
+        .into_any_element()
+}
+
+fn row(
+    title: impl Into<SharedString>,
+    detail: Option<SharedString>,
+    control: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    h_flex()
+        .px_4()
+        .py_3()
+        .gap_4()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(div().text_sm().child(title.into()))
+                .children(detail.map(|d| div().text_xs().text_color(theme.muted_foreground).child(d))),
+        )
+        .child(div().flex_none().child(control))
+        .into_any_element()
+}
+
+fn section(title: &'static str, rows: Vec<AnyElement>, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let mut card = v_flex().rounded(theme.radius_lg).bg(theme.popover);
+    for (i, r) in rows.into_iter().enumerate() {
+        card = card.child(div().when(i > 0, |d| d.border_t_1().border_color(theme.background)).child(r));
+    }
+    v_flex()
+        .gap_2()
+        .child(div().px_1().text_sm().font_semibold().text_color(theme.muted_foreground).child(title))
+        .child(card)
+        .into_any_element()
+}
+
+impl Render for SettingsPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = state::settings(cx).clone();
+        let mut sections = Vec::new();
+
+        if platform::TRAY_SUPPORTED {
+            let tray = Self::toggle("tray-icon", settings.tray_icon, false, cx, |_, v, _, cx| {
+                state::update_settings(cx, |s| s.tray_icon = v)
+            });
+            let close =
+                Self::toggle("close-to-tray", settings.close_to_tray, !settings.tray_icon, cx, |_, v, _, cx| {
+                    state::update_settings(cx, |s| s.close_to_tray = v)
+                });
+            let autostart =
+                Self::toggle("autostart", self.autostart, false, cx, |this, v, _, cx| this.set_autostart(v, cx));
+            let hidden_disabled = !self.autostart || !settings.tray_icon;
+            let start_hidden =
+                Self::toggle("start-hidden", settings.start_hidden, hidden_disabled, cx, |this, v, _, cx| {
+                    state::update_settings(cx, |s| s.start_hidden = v);
+                    if this.autostart {
+                        this.set_autostart(true, cx);
+                    }
+                });
+            sections.push(section(
+                "General",
+                vec![
+                    row("Show icon in the system tray", None, tray, cx),
+                    row(
+                        "Close to tray",
+                        Some("Closing the window keeps VaultDesk running in the tray.".into()),
+                        close,
+                        cx,
+                    ),
+                    row("Start with Windows", None, autostart, cx),
+                    row("Start in the tray", Some("Applies when Windows starts VaultDesk.".into()), start_hidden, cx),
+                ],
+                cx,
+            ));
+        }
+
+        let lock = segmented("lock", &LOCK_CHOICES, settings.auto_lock_minutes, cx, |v, _, cx| {
+            state::update_settings(cx, |s| s.auto_lock_minutes = v)
+        });
+        let clip = segmented("clip", &CLIPBOARD_CHOICES, settings.clipboard_clear_seconds, cx, |v, _, cx| {
+            state::update_settings(cx, |s| s.clipboard_clear_seconds = v)
+        });
+        sections.push(section(
+            "Security",
+            vec![row("Lock after inactivity", None, lock, cx), row("Clear copied passwords after", None, clip, cx)],
+            cx,
+        ));
+
+        let appearance = segmented("theme", &THEME_CHOICES, settings.theme, cx, |v, window, cx| {
+            state::update_settings(cx, |s| s.theme = v);
+            theme::apply(v, Some(window), cx);
+        });
+        sections.push(section("Appearance", vec![row("Theme", None, appearance, cx)], cx));
+
+        let theme = cx.theme().clone();
+        let saved = self.connection_saved;
+        let cloudflare = v_flex()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_0p5()
+                            .child(div().text_sm().child("Cloudflare Access service token"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Only needed when the server sits behind Cloudflare Access."),
+                            ),
+                    )
+                    .when(saved, |el| {
+                        el.child(
+                            h_flex()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(theme.success)
+                                .child(icon(Ico::Check).size(px(12.)))
+                                .child("Saved"),
+                        )
+                    })
+                    .child(
+                        btn("save-connection")
+                            .ghost()
+                            .small()
+                            .label("Save")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_connection(cx))),
+                    ),
+            )
+            .child(field(&self.cf_id).aria_label("Cloudflare Access client ID"))
+            .child(field(&self.cf_secret).aria_label("Cloudflare Access client secret").mask_toggle())
+            .into_any_element();
+        let transfer = vec![self.render_import(cx), self.render_export(cx)];
+        sections.push(section("Import & export", transfer, cx));
+        sections.push(section("Connection", vec![self.render_server_row(cx), cloudflare], cx));
+
+        let synced: SharedString = match &self.last_sync {
+            Some(ts) => format!("Last synced {}", time_ago(ts)).into(),
+            None => "Not synced yet".into(),
+        };
+        let account_actions = h_flex()
+            .gap_2()
+            .child(
+                btn("settings-sync")
+                    .ghost()
+                    .small()
+                    .icon(icon(Ico::RefreshCw))
+                    .label("Sync now")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::SyncNow))),
+            )
+            .child(
+                btn("settings-logout")
+                    .danger()
+                    .small()
+                    .label("Log out")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.confirm_logout(window, cx))),
+            );
+        sections.push(section("Account", vec![row(self.email.clone(), Some(synced), account_actions, cx)], cx));
+
+        let about = self.render_about(cx);
+        sections.push(section("About", about, cx));
+
+        v_flex()
+            .size_full()
+            .track_focus(&self.focus)
+            .key_context("SettingsPage")
+            .on_action(cx.listener(|_, _: &CloseSettings, _, cx| cx.emit(SettingsEvent::Close)))
+            .child(
+                h_flex()
+                    .px_6()
+                    .h(px(60.))
+                    .flex_none()
+                    .justify_between()
+                    .child(div().text_lg().font_semibold().child("Settings"))
+                    .child(
+                        btn("close-settings")
+                            .ghost()
+                            .small()
+                            .icon(icon(Ico::X))
+                            .tooltip("Close (Esc)")
+                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::Close))),
+                    ),
+            )
+            .child(
+                div().id("settings-scroll").flex_1().overflow_y_scroll().child(
+                    v_flex()
+                        .px_6()
+                        .pb_8()
+                        .gap_6()
+                        .max_w(px(720.))
+                        .children(self.error.clone().map(|e| error_text(e, cx).px_1()))
+                        .children(sections),
+                ),
+            )
+    }
+}
