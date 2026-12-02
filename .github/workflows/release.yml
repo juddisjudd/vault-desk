@@ -15,7 +15,7 @@ jobs:
       VAULTDESK_UPDATE_REPO: ${{ github.repository }}
       VAULTDESK_UPDATE_PUBKEY: ${{ vars.UPDATE_PUBLIC_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -66,7 +66,7 @@ jobs:
           sha256sum "$installer" | cut -d' ' -f1 > "$installer.sha256"
 
       - name: Publish the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |
