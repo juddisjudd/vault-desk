@@ -106,6 +106,13 @@ pub fn session() -> Session {
     let mut old = login("c14", "Old forum account", "pine", "forum123", "https://forum.example", None, false, None);
     old["deletedDate"] = json!("2026-11-20T10:00:00Z");
     ciphers.push(old);
+    let mut retired =
+        login("c15", "Old ISP portal", "jpine", "Isp-2019!", "https://my.oldisp.example", None, false, None);
+    retired["archivedDate"] = json!("2026-10-12T10:00:00Z");
+    ciphers.push(retired);
+    for cipher in &mut ciphers {
+        cipher.as_object_mut().unwrap().entry("archivedDate").or_insert(Value::Null);
+    }
 
     let sync = json!({
         "profile": { "id": "demo-user", "email": EMAIL, "name": "Demo", "organizations": [] },

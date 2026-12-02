@@ -420,6 +420,14 @@ impl ApiClient {
         self.authed("PUT", &format!("/api/ciphers/{id}/restore"), None)
     }
 
+    pub fn archive_cipher(&self, id: &str) -> Result<Value> {
+        self.authed("PUT", &format!("/api/ciphers/{id}/archive"), None)
+    }
+
+    pub fn unarchive_cipher(&self, id: &str) -> Result<Value> {
+        self.authed("PUT", &format!("/api/ciphers/{id}/unarchive"), None)
+    }
+
     pub fn delete_cipher(&self, id: &str) -> Result<()> {
         self.authed("DELETE", &format!("/api/ciphers/{id}"), None).map(|_| ())
     }

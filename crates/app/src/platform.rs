@@ -1,3 +1,5 @@
+use std::sync::mpsc;
+
 use gpui_kit::*;
 
 pub enum TrayCommand {
@@ -6,25 +8,40 @@ pub enum TrayCommand {
     Quit,
 }
 
+pub enum SystemEvent {
+    Locked,
+    // The sender is answered once the vault has locked, so Windows does not sleep with keys in memory.
+    Suspending(mpsc::SyncSender<()>),
+}
+
 #[cfg(windows)]
 mod imp {
+    use std::cell::RefCell;
     use std::sync::mpsc;
+    use std::time::Duration;
 
     use gpui_kit::Window;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Power::RegisterSuspendResumeNotification;
+    use windows_sys::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        ASFW_ANY, AllowSetForegroundWindow, IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
+        DispatchMessageW, GetMessageW, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, MSG, PBT_APMSUSPEND,
+        RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+        SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE,
+        WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
     };
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
 
-    use super::TrayCommand;
+    use super::{SystemEvent, TrayCommand};
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_VALUE: &str = "VaultDesk";
@@ -56,6 +73,98 @@ mod imp {
                 SetForegroundWindow(h);
             }
         }
+    }
+
+    pub fn set_capture_protection(window: &Window, protect: bool) {
+        let Some(h) = hwnd(window) else { return };
+        unsafe {
+            if !protect {
+                SetWindowDisplayAffinity(h, WDA_NONE);
+            } else if SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) == 0 {
+                // Windows 10 before version 2004 lacks WDA_EXCLUDEFROMCAPTURE; WDA_MONITOR blacks the window out.
+                SetWindowDisplayAffinity(h, WDA_MONITOR);
+            }
+        }
+    }
+
+    pub fn set_always_on_top(window: &Window, on: bool) {
+        if let Some(h) = hwnd(window) {
+            let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            unsafe { SetWindowPos(h, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+        }
+    }
+
+    thread_local! {
+        static SYSTEM_EVENTS: RefCell<Option<mpsc::Sender<SystemEvent>>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn system_event_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let event = match (msg, wparam as u32) {
+            (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK) => Some((SystemEvent::Locked, None)),
+            (WM_POWERBROADCAST, PBT_APMSUSPEND) => {
+                let (ack, done) = mpsc::sync_channel(1);
+                Some((SystemEvent::Suspending(ack), Some(done)))
+            }
+            _ => None,
+        };
+        if let Some((event, done)) = event {
+            let sent = SYSTEM_EVENTS.with(|s| s.borrow().as_ref().is_some_and(|tx| tx.send(event).is_ok()));
+            if let (true, Some(done)) = (sent, done) {
+                let _ = done.recv_timeout(Duration::from_millis(1500));
+            }
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    pub fn watch_system_events() -> mpsc::Receiver<SystemEvent> {
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new().name("system-events".into()).spawn(move || unsafe {
+            let class = wide("VaultDeskSystemEvents");
+            let instance = GetModuleHandleW(std::ptr::null());
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(system_event_proc),
+                hInstance: instance,
+                lpszClassName: class.as_ptr(),
+                ..Default::default()
+            };
+            if RegisterClassW(&wc) == 0 {
+                log::error!("system events: RegisterClassW failed ({})", GetLastError());
+                return;
+            }
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                log::error!("system events: CreateWindowExW failed ({})", GetLastError());
+                return;
+            }
+            SYSTEM_EVENTS.with(|s| *s.borrow_mut() = Some(tx));
+            if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) == 0 {
+                log::error!("system events: no session lock notifications ({})", GetLastError());
+            }
+            if RegisterSuspendResumeNotification(hwnd, DEVICE_NOTIFY_WINDOW_HANDLE) == 0 {
+                log::error!("system events: no sleep notifications ({})", GetLastError());
+            }
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                DispatchMessageW(&msg);
+            }
+        });
+        if let Err(e) = spawned {
+            log::error!("system events: {e}");
+        }
+        rx
     }
 
     pub fn autostart_enabled() -> bool {
@@ -161,11 +270,16 @@ mod imp {
 
     use gpui_kit::Window;
 
-    use super::TrayCommand;
+    use super::{SystemEvent, TrayCommand};
 
     pub fn hide_window(_: &Window) {}
     pub fn show_window(window: &Window) {
         window.activate_window();
+    }
+    pub fn set_capture_protection(_: &Window, _: bool) {}
+    pub fn set_always_on_top(_: &Window, _: bool) {}
+    pub fn watch_system_events() -> mpsc::Receiver<SystemEvent> {
+        mpsc::channel().1
     }
     pub fn autostart_enabled() -> bool {
         false
@@ -191,6 +305,7 @@ mod imp {
 pub use imp::*;
 
 pub const TRAY_SUPPORTED: bool = cfg!(windows);
+pub const NATIVE_HOOKS: bool = cfg!(windows);
 
 pub fn open_folder(path: &std::path::Path, cx: &App) {
     cx.open_with_system(path);

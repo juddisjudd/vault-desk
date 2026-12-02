@@ -11,12 +11,13 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::Value;
 use vault_desk_core::Error;
+use vault_desk_core::health;
 use vault_desk_core::session::{self, Session};
 use vault_desk_core::totp;
 use vault_desk_core::transfer::{self, ExportFormat, ImportBundle, Parsed};
 use vault_desk_core::vault::{CustomFieldKind, ItemDraft, ItemKind, VaultItem};
 
-use crate::app::{AppView, FocusSearch, NewItem, SyncNow};
+use crate::app::{AppView, CopyPassword, CopyTotp, CopyUsername, FocusSearch, NewItem, OpenGenerator, SyncNow};
 use crate::generator::GeneratorPanel;
 use crate::item_form::{FormEvent, ItemForm, kind_icon};
 use crate::settings::{ExportUi, ImportUi, SettingsEvent, SettingsPage};
@@ -35,9 +36,24 @@ enum Filter {
     All,
     Favorites,
     Trash,
+    Archive,
     Kind(ItemKind),
     Folder(Option<String>),
     Collection(String),
+}
+
+fn filter_matches(filter: &Filter, item: &VaultItem) -> bool {
+    match filter {
+        Filter::Trash => item.deleted,
+        _ if item.deleted => false,
+        Filter::Archive => item.is_archived(),
+        _ if item.is_archived() => false,
+        Filter::All => true,
+        Filter::Favorites => item.favorite,
+        Filter::Kind(k) => item.kind == *k,
+        Filter::Folder(f) => item.org_id.is_none() && item.folder_id == *f,
+        Filter::Collection(c) => item.collection_ids.contains(c),
+    }
 }
 
 struct PendingImport {
@@ -74,11 +90,19 @@ struct DetailField {
     lead: Option<Ico>,
 }
 
+struct LeakResult {
+    id: String,
+    revision: String,
+    count: u64,
+}
+
 #[derive(Clone)]
 enum Guarded {
     Reveal(String),
     Copy { label: String, value: String },
     Edit,
+    Clone,
+    CheckLeaks,
 }
 
 pub struct VaultView {
@@ -94,6 +118,8 @@ pub struct VaultView {
     editor: Option<Entity<ItemForm>>,
     settings: Option<Entity<SettingsPage>>,
     pending_import: Option<PendingImport>,
+    leak_check: Option<String>,
+    leak_result: Option<LeakResult>,
     syncing: bool,
     sync_error: Option<SharedString>,
     list_scroll: UniformListScrollHandle,
@@ -122,6 +148,18 @@ fn group_code(code: &str) -> String {
 
 fn masked(value: &str) -> String {
     "•".repeat(value.chars().count().clamp(8, 16))
+}
+
+fn group_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 impl VaultView {
@@ -179,6 +217,8 @@ impl VaultView {
             editor: None,
             settings: None,
             pending_import: None,
+            leak_check: None,
+            leak_result: None,
             syncing: false,
             sync_error: None,
             list_scroll: UniformListScrollHandle::new(),
@@ -219,19 +259,7 @@ impl VaultView {
     }
 
     fn matches_filter(&self, item: &VaultItem) -> bool {
-        if self.filter == Filter::Trash {
-            return item.deleted;
-        }
-        if item.deleted {
-            return false;
-        }
-        match &self.filter {
-            Filter::All | Filter::Trash => true,
-            Filter::Favorites => item.favorite,
-            Filter::Kind(k) => item.kind == *k,
-            Filter::Folder(f) => item.org_id.is_none() && item.folder_id == *f,
-            Filter::Collection(c) => item.collection_ids.contains(c),
-        }
+        filter_matches(&self.filter, item)
     }
 
     fn refresh_visible(&mut self, cx: &mut Context<Self>) {
@@ -505,6 +533,147 @@ impl VaultView {
             window,
             cx,
         );
+    }
+
+    fn set_archived(&mut self, id: String, archive: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.session.api.clone();
+        let target = id.clone();
+        let task = cx.background_spawn(async move {
+            if archive { api.archive_cipher(&target) } else { api.unarchive_cipher(&target) }
+        });
+        self.run_mutation(
+            task,
+            Some(if archive { "Item archived." } else { "Item moved out of the archive." }),
+            move |this, raw: Value, cx| {
+                this.session.vault.apply_archive(&id, archive, &raw);
+                if this.selected_item().is_some_and(|i| !this.matches_filter(i)) {
+                    this.select(None, cx);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn clone_item(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.session.vault.item(id) else { return };
+        let draft = ItemDraft::clone_of(item);
+        let left_out = match (item.passkey_count > 0, item.attachment_count > 0) {
+            (false, false) => {
+                self.open_editor(draft, window, cx);
+                return;
+            }
+            (true, false) => "the passkey",
+            (false, true) => "attachments",
+            (true, true) => "the passkey and attachments",
+        };
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            let draft = draft.clone();
+            alert
+                .title("Clone this item?")
+                .description(format!("The clone gets everything except {left_out}. Those can't be copied."))
+                .confirm()
+                .ok_text("Clone")
+                .on_ok(move |_, window, cx| {
+                    let draft = draft.clone();
+                    let _ = view.update(cx, |this, cx| this.open_editor(draft, window, cx));
+                    true
+                })
+                .on_cancel(|_, _, _| true)
+        });
+    }
+
+    fn check_leaks(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.session.vault.item(&id) else { return };
+        let (password, revision) = (item.value("password").to_string(), item.revision_date.clone());
+        if password.is_empty() || self.leak_check.is_some() {
+            return;
+        }
+        self.leak_check = Some(id.clone());
+        self.leak_result = None;
+        cx.notify();
+        let task = cx.background_spawn(async move { health::breach_count(&password) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.leak_check = None;
+                match result {
+                    Ok(count) => this.leak_result = Some(LeakResult { id, revision, count }),
+                    Err(e) => {
+                        let message = match e {
+                            Error::Network(e) => format!("Could not reach Have I Been Pwned: {e}"),
+                            e => format!("Could not check the password: {e}"),
+                        };
+                        window.push_notification(Notification::error(message), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn leak_row(&self, item: &VaultItem, cx: &App) -> Option<AnyElement> {
+        let result = self.leak_result.as_ref().filter(|r| r.id == item.id && r.revision == item.revision_date)?;
+        let theme = cx.theme();
+        let (ico, color, text) = match result.count {
+            0 => (Ico::ShieldCheck, theme.success, "Not found in any known data breach.".to_string()),
+            1 => (Ico::TriangleAlert, theme.warning, "Found once in a data breach. Change this password.".to_string()),
+            n => (
+                Ico::TriangleAlert,
+                theme.warning,
+                format!("Found {} times in data breaches. Change this password.", group_thousands(n)),
+            ),
+        };
+        Some(
+            h_flex()
+                .px_4()
+                .py_2()
+                .gap_3()
+                .text_xs()
+                .text_color(color)
+                .child(icon(ico).size(px(15.)).text_color(color))
+                .child(text)
+                .into_any_element(),
+        )
+    }
+
+    fn shortcut_item(&self) -> Option<&VaultItem> {
+        if self.editor.is_some() || self.settings.is_some() {
+            return None;
+        }
+        self.selected_item()
+    }
+
+    fn copy_username(&mut self, _: &CopyUsername, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.shortcut_item() else { return };
+        match item.value("username") {
+            "" => window.push_notification(Notification::info("This item has no username.").autohide(true), cx),
+            username => copy_value("Username", username, false, window, cx),
+        }
+    }
+
+    fn copy_password(&mut self, _: &CopyPassword, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.shortcut_item() else { return };
+        let password = item.value("password").to_string();
+        if item.kind != ItemKind::Login || password.is_empty() || !item.view_password {
+            window.push_notification(Notification::info("This item has no password to copy.").autohide(true), cx);
+            return;
+        }
+        let id = item.id.clone();
+        self.guarded(&id, Guarded::Copy { label: "Password".into(), value: password }, window, cx);
+    }
+
+    fn copy_totp(&mut self, _: &CopyTotp, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.shortcut_item() else { return };
+        let Ok(code) = totp::generate_now(item.value("totp")) else {
+            window.push_notification(Notification::info("This item has no verification code.").autohide(true), cx);
+            return;
+        };
+        let id = item.id.clone();
+        self.guarded(&id, Guarded::Copy { label: "Verification code".into(), value: code.code }, window, cx);
     }
 
     fn confirm_delete_forever(&mut self, id: String, name: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -983,30 +1152,13 @@ impl VaultView {
                     self.open_editor(draft, window, cx);
                 }
             }
+            Guarded::Clone => self.clone_item(&item_id, window, cx),
+            Guarded::CheckLeaks => self.check_leaks(item_id, window, cx),
         }
     }
 
     fn counts(&self) -> impl Fn(&Filter) -> usize + '_ {
-        move |f: &Filter| {
-            self.session
-                .vault
-                .items
-                .iter()
-                .filter(|item| {
-                    if *f == Filter::Trash {
-                        return item.deleted;
-                    }
-                    !item.deleted
-                        && match f {
-                            Filter::All | Filter::Trash => true,
-                            Filter::Favorites => item.favorite,
-                            Filter::Kind(k) => item.kind == *k,
-                            Filter::Folder(id) => item.org_id.is_none() && item.folder_id == *id,
-                            Filter::Collection(c) => item.collection_ids.contains(c),
-                        }
-                })
-                .count()
-        }
+        move |f: &Filter| self.session.vault.items.iter().filter(|item| filter_matches(f, item)).count()
     }
 
     // MARK: sidebar
@@ -1056,7 +1208,7 @@ impl VaultView {
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.counts();
         let counts: Vec<(Filter, usize)> = {
-            let mut v = vec![Filter::All, Filter::Favorites, Filter::Trash, Filter::Folder(None)];
+            let mut v = vec![Filter::All, Filter::Favorites, Filter::Trash, Filter::Archive, Filter::Folder(None)];
             v.extend(ItemKind::ALL.iter().map(|k| Filter::Kind(*k)));
             v.extend(self.session.vault.folders.iter().map(|f| Filter::Folder(Some(f.id.clone()))));
             v.extend(self.session.vault.collections.iter().map(|c| Filter::Collection(c.id.clone())));
@@ -1142,7 +1294,16 @@ impl VaultView {
                 nav = nav.child(self.nav_row(Nav::new(id, Ico::Inbox, label, n(&f), f), None, cx));
             }
         }
-        nav = nav.child(gap()).child(self.nav_row(
+        nav = nav.child(gap());
+        let archived = n(&Filter::Archive);
+        if self.session.vault.supports_archive || archived > 0 {
+            nav = nav.child(self.nav_row(
+                Nav::new("nav-archive", Ico::Archive, "Archive", archived, Filter::Archive),
+                None,
+                cx,
+            ));
+        }
+        nav = nav.child(self.nav_row(
             Nav::new("nav-trash", Ico::Trash, "Trash", n(&Filter::Trash), Filter::Trash),
             None,
             cx,
@@ -1213,7 +1374,7 @@ impl VaultView {
                             .ghost()
                             .small()
                             .icon(icon(Ico::WandSparkles))
-                            .tooltip("Password generator")
+                            .tooltip("Password generator (Ctrl+G)")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_generator(window, cx))),
                     )
                     .child(
@@ -1269,6 +1430,8 @@ impl VaultView {
                     format!("No items match “{}”.", self.query).into()
                 } else if self.filter == Filter::Trash {
                     "Trash is empty.".into()
+                } else if self.filter == Filter::Archive {
+                    "Nothing is archived. Archive items you want to keep but rarely use.".into()
                 } else {
                     "Nothing here yet.".into()
                 };
@@ -1277,10 +1440,12 @@ impl VaultView {
                     .items_center()
                     .justify_center()
                     .gap_3()
+                    .px_6()
                     .text_sm()
+                    .text_center()
                     .text_color(theme.muted_foreground)
                     .child(message)
-                    .when(self.query.is_empty() && self.filter != Filter::Trash, |el| {
+                    .when(self.query.is_empty() && !matches!(self.filter, Filter::Trash | Filter::Archive), |el| {
                         el.child(btn("empty-new").ghost().small().icon(icon(Ico::Plus)).label("New item").on_click(
                             cx.listener(|this, _: &ClickEvent, window, cx| this.new_item(&NewItem, window, cx)),
                         ))
@@ -1410,8 +1575,15 @@ impl VaultView {
         let revealed = self.revealed.contains(&key);
         let shown = if secret && !revealed { masked(&value) } else { value.clone() };
         let can_copy = !(secret && !item.view_password);
-        let (reveal_id, copy_id) = (item.id.clone(), item.id.clone());
+        let (reveal_id, copy_id, leak_id) = (item.id.clone(), item.id.clone(), item.id.clone());
         let (reveal_key, copy_label, copy_value_owned) = (key.clone(), label.to_string(), value.clone());
+        let shortcut = match (item.kind, key.as_str()) {
+            (_, "username") => " (Ctrl+U)",
+            (ItemKind::Login, "password") => " (Ctrl+P)",
+            _ => "",
+        };
+        let leak_checkable = item.kind == ItemKind::Login && key == "password" && item.view_password;
+        let checking = self.leak_check.as_deref() == Some(item.id.as_str());
 
         let value_el = div()
             .flex_1()
@@ -1435,13 +1607,26 @@ impl VaultView {
                         })),
                 )
             })
+            .when(leak_checkable, |el| {
+                el.child(
+                    btn("check-leaks")
+                        .ghost()
+                        .xsmall()
+                        .icon(icon(Ico::ShieldQuestionMark))
+                        .tooltip("Check if this password leaked")
+                        .loading(checking)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.guarded(&leak_id, Guarded::CheckLeaks, window, cx)
+                        })),
+                )
+            })
             .when(can_copy, |el| {
                 el.child(
                     btn(SharedString::from(format!("copy-{key}")))
                         .ghost()
                         .xsmall()
                         .icon(icon(Ico::Copy))
-                        .tooltip(format!("Copy {}", copy_label.to_lowercase()))
+                        .tooltip(format!("Copy {}{shortcut}", copy_label.to_lowercase()))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             if secret {
                                 let action =
@@ -1529,7 +1714,7 @@ impl VaultView {
                             .ghost()
                             .xsmall()
                             .icon(icon(Ico::Copy))
-                            .tooltip("Copy verification code")
+                            .tooltip("Copy verification code (Ctrl+T)")
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 let action =
                                     Guarded::Copy { label: "Verification code".into(), value: copy_code.clone() };
@@ -1572,6 +1757,9 @@ impl VaultView {
                 lead,
             };
             primary.push(self.field_row(&item, field, cx));
+            if item.kind == ItemKind::Login && spec.key == "password" {
+                primary.extend(self.leak_row(&item, cx));
+            }
         }
         if !item.value("totp").is_empty() {
             primary.push(self.render_totp(&item, cx));
@@ -1678,6 +1866,9 @@ impl VaultView {
         if item.attachment_count > 0 {
             meta.push(format!("{} attachment(s), managed in the web vault", item.attachment_count));
         }
+        if let Some(date) = &item.archived_date {
+            meta.push(format!("Archived {}", format_date(date)));
+        }
 
         let location: Option<String> = match (&item.org_id, &item.folder_id) {
             (Some(org), _) => self.session.vault.org_name(org).map(String::from),
@@ -1710,6 +1901,9 @@ impl VaultView {
                 )
         } else {
             let (fav_id, edit_id, trash_id) = (id.clone(), id.clone(), id.clone());
+            let (clone_id, archive_id) = (id.clone(), id.clone());
+            let archived = item.is_archived();
+            let can_archive = self.session.vault.supports_archive || archived;
             h_flex()
                 .gap_1()
                 .child(
@@ -1726,6 +1920,31 @@ impl VaultView {
                             this.toggle_favorite(fav_id.clone(), window, cx)
                         })),
                 )
+                .when(item.org_id.is_none(), |el| {
+                    el.child(
+                        btn("clone")
+                            .ghost()
+                            .small()
+                            .icon(icon(Ico::CopyPlus))
+                            .tooltip("Clone")
+                            .disabled(item.decrypt_failed)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.guarded(&clone_id, Guarded::Clone, window, cx)
+                            })),
+                    )
+                })
+                .when(can_archive, |el| {
+                    el.child(
+                        btn("archive")
+                            .ghost()
+                            .small()
+                            .icon(icon(if archived { Ico::ArchiveRestore } else { Ico::Archive }))
+                            .tooltip(if archived { "Move out of the archive" } else { "Archive" })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.set_archived(archive_id.clone(), !archived, window, cx)
+                            })),
+                    )
+                })
                 .child(
                     btn("trash")
                         .ghost()
@@ -1825,7 +2044,7 @@ impl VaultView {
 
     fn render_empty_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let empty = self.session.vault.items.iter().all(|i| i.deleted);
+        let empty = self.session.vault.items.iter().all(|i| i.deleted || i.is_archived());
         v_flex()
             .size_full()
             .items_center()
@@ -1859,7 +2078,11 @@ impl Render for VaultView {
                 cx.listener(|this, _: &FocusSearch, window, cx| this.search.update(cx, |s, cx| s.focus(window, cx))),
             )
             .on_action(cx.listener(Self::new_item))
-            .on_action(cx.listener(Self::sync_now));
+            .on_action(cx.listener(Self::sync_now))
+            .on_action(cx.listener(Self::copy_username))
+            .on_action(cx.listener(Self::copy_password))
+            .on_action(cx.listener(Self::copy_totp))
+            .on_action(cx.listener(|this, _: &OpenGenerator, window, cx| this.open_generator(window, cx)));
 
         if let Some(page) = self.settings.clone() {
             return root.child(div().flex_1().h_full().min_w_0().child(page));
@@ -1874,5 +2097,17 @@ impl Render for VaultView {
             self.render_empty_detail(cx).into_any_element()
         };
         root.child(self.render_list(cx)).child(div().flex_1().h_full().min_w_0().child(detail))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::group_thousands;
+
+    #[test]
+    fn groups_thousands() {
+        assert_eq!(group_thousands(7), "7");
+        assert_eq!(group_thousands(1000), "1,000");
+        assert_eq!(group_thousands(9_659_365), "9,659,365");
     }
 }

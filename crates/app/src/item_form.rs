@@ -6,10 +6,11 @@ use gpui_kit::component::{ActiveTheme, Disableable, IndexPath, Sizable, StyledEx
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use vault_desk_core::generator::generate_password;
+use vault_desk_core::health::{self, Strength};
 use vault_desk_core::vault::{CustomField, CustomFieldKind, FieldSpec, Folder, ItemDraft, ItemKind, UriEntry};
 
 use crate::state;
-use crate::ui::{Ico, btn, error_text, field, field_icon, icon};
+use crate::ui::{Ico, btn, error_text, field, field_icon, icon, strength_meter};
 
 pub enum FormEvent {
     Save(ItemDraft),
@@ -76,6 +77,7 @@ pub struct ItemForm {
     folder: Entity<FolderSelect>,
     favorite: bool,
     reprompt: bool,
+    strength: Option<Strength>,
     error: Option<SharedString>,
     saving: bool,
     _subscriptions: Vec<Subscription>,
@@ -115,12 +117,14 @@ impl ItemForm {
             folder,
             favorite: draft.favorite,
             reprompt: draft.reprompt,
+            strength: None,
             error: None,
             saving: false,
             base: draft.clone(),
             _subscriptions: vec![save_on_enter],
         };
         form.fields = Self::build_fields(draft.kind, &draft, window, cx);
+        form.watch_password(window, cx);
         for uri in &draft.uris {
             form.push_uri(&uri.uri, uri.match_type, window, cx);
         }
@@ -155,6 +159,33 @@ impl ItemForm {
                 (*spec, input)
             })
             .collect()
+    }
+
+    fn line_input(&self, key: &str) -> Option<&Entity<InputState>> {
+        self.fields.iter().find_map(|(spec, input)| match input {
+            FieldInput::Line(s) if spec.key == key => Some(s),
+            _ => None,
+        })
+    }
+
+    fn watch_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.line_input("password").cloned() {
+            let sub = cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, _, cx| {
+                if let InputEvent::Change = ev {
+                    this.update_strength(cx);
+                }
+            });
+            self._subscriptions.push(sub);
+        }
+        self.update_strength(cx);
+    }
+
+    fn update_strength(&mut self, cx: &mut Context<Self>) {
+        let value = |key: &str| self.line_input(key).map(|s| s.read(cx).value().to_string()).unwrap_or_default();
+        let (password, username) = (value("password"), value("username"));
+        let name = self.name.read(cx).value().to_string();
+        self.strength = health::strength(&password, &[&username, &name]);
+        cx.notify();
     }
 
     fn push_uri(&mut self, value: &str, match_type: Option<u8>, window: &mut Window, cx: &mut Context<Self>) {
@@ -240,6 +271,7 @@ impl ItemForm {
         draft.kind = kind;
         self.base.kind = kind;
         self.fields = Self::build_fields(kind, &draft, window, cx);
+        self.watch_password(window, cx);
         if kind == ItemKind::Login && self.uris.is_empty() {
             self.push_uri("", None, window, cx);
         }
@@ -258,7 +290,7 @@ impl ItemForm {
                 });
             }
         }
-        cx.notify();
+        self.update_strength(cx);
     }
 
     fn render_type_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -315,15 +347,14 @@ impl ItemForm {
     fn render_section_fields(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let kind = self.base.kind;
         if kind == ItemKind::Login {
-            return v_flex()
-                .gap_2()
-                .children(
-                    self.fields
-                        .iter()
-                        .map(|(spec, input)| self.render_control(spec, input, true, cx))
-                        .collect::<Vec<_>>(),
-                )
-                .into_any_element();
+            let mut rows = Vec::new();
+            for (spec, input) in &self.fields {
+                rows.push(self.render_control(spec, input, true, cx));
+                if spec.key == "password" && self.strength.is_some() {
+                    rows.push(strength_meter(self.strength, cx).px_1().into_any_element());
+                }
+            }
+            return v_flex().gap_2().children(rows).into_any_element();
         }
         let rows: Vec<AnyElement> = self
             .fields

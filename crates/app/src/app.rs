@@ -8,14 +8,17 @@ use vault_desk_core::session::Session;
 use vault_desk_core::store::ThemePreference;
 
 use crate::login::LoginView;
-use crate::platform::{self, TrayCommand};
+use crate::platform::{self, SystemEvent, TrayCommand};
 use crate::state::AppState;
 use crate::title_bar::TitleBar;
 use crate::unlock::UnlockView;
 use crate::vault_view::VaultView;
 use crate::{state, theme};
 
-gpui_kit::actions!(vault_desk, [LockVault, FocusSearch, NewItem, SyncNow]);
+gpui_kit::actions!(
+    vault_desk,
+    [LockVault, FocusSearch, NewItem, SyncNow, CopyUsername, CopyPassword, CopyTotp, OpenGenerator]
+);
 
 pub fn init(cx: &mut App) {
     crate::settings::init(cx);
@@ -24,6 +27,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-f", FocusSearch, Some("VaultView")),
         KeyBinding::new("ctrl-n", NewItem, Some("VaultView")),
         KeyBinding::new("f5", SyncNow, Some("VaultView")),
+        KeyBinding::new("ctrl-u", CopyUsername, Some("VaultView")),
+        KeyBinding::new("ctrl-p", CopyPassword, Some("VaultView")),
+        KeyBinding::new("ctrl-t", CopyTotp, Some("VaultView")),
+        KeyBinding::new("ctrl-g", OpenGenerator, Some("VaultView")),
     ]);
 }
 
@@ -38,6 +45,8 @@ pub struct AppView {
     last_activity: Instant,
     tray: Option<platform::Tray>,
     show_requests: mpsc::Receiver<()>,
+    system_events: mpsc::Receiver<SystemEvent>,
+    window_flags: Option<(bool, bool)>,
     _ticker: Task<()>,
     _platform_poll: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -98,10 +107,13 @@ impl AppView {
             last_activity: Instant::now(),
             tray: None,
             show_requests,
+            system_events: platform::watch_system_events(),
+            window_flags: None,
             _ticker: ticker,
             _platform_poll: platform_poll,
             _subscriptions: vec![keystrokes, appearance, settings_changed],
         };
+        view.apply_window_flags(window, cx);
         view.sync_tray(cx);
         if view.tray.is_none() {
             platform::show_window(window);
@@ -135,6 +147,30 @@ impl AppView {
                 TrayCommand::Lock => self.lock(window, cx),
                 TrayCommand::Quit => cx.quit(),
             }
+        }
+        while let Ok(event) = self.system_events.try_recv() {
+            let lock = state::settings(cx).lock_with_system;
+            match event {
+                SystemEvent::Locked if lock => self.lock(window, cx),
+                SystemEvent::Locked => {}
+                SystemEvent::Suspending(done) => {
+                    if lock {
+                        self.lock(window, cx);
+                    }
+                    let _ = done.send(());
+                }
+            }
+        }
+        self.apply_window_flags(window, cx);
+    }
+
+    fn apply_window_flags(&mut self, window: &Window, cx: &App) {
+        let settings = state::settings(cx);
+        let wanted = (!settings.allow_screen_capture, settings.always_on_top);
+        if self.window_flags != Some(wanted) {
+            platform::set_capture_protection(window, wanted.0);
+            platform::set_always_on_top(window, wanted.1);
+            self.window_flags = Some(wanted);
         }
     }
 

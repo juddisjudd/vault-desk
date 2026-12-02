@@ -29,17 +29,34 @@ VaultDesk updates itself. When a new version is out, a dot appears on the settin
 ## What it does
 
 - Logs in with your master password (PBKDF2 or Argon2id). Two-step login works with an authenticator app, an email code or a YubiKey.
-- Shows, searches, creates, edits and deletes logins, cards, identities, secure notes and SSH keys, with folders, collections, favorites and trash.
+- Shows, searches, creates, clones, edits and deletes logins, cards, identities, secure notes and SSH keys, with folders, collections, favorites, archive and trash.
 - Shows live verification codes (TOTP), generates passwords and keeps password history.
+- Rates password strength as you type, and checks a password against known data breaches when you ask.
 - Imports and exports Bitwarden JSON and CSV files.
 - Works offline from an encrypted copy on your computer.
 
 Your vault is encrypted and decrypted on your computer, with the same protocol as the official Bitwarden apps.
 
+Archive needs a server that supports it. Vaultwarden 1.37.5 does. On servers without it, the Archive view stays hidden.
+
+The breach check uses [Have I Been Pwned](https://haveibeenpwned.com/Passwords). Only the first 5 characters of the password's SHA-1 hash leave your computer, never the password.
+
 Security defaults:
 
-- The vault locks after 15 minutes without use. Ctrl+L locks it right away.
+- The vault locks after 15 minutes without use, and when Windows locks or goes to sleep. Ctrl+L locks it right away.
 - Copied passwords are kept out of Windows clipboard history and cloud clipboard, and are cleared after 30 seconds.
+- VaultDesk is left out of screenshots, screen recordings and shared screens. Turn on **Allow screenshots and screen sharing** in Settings to change this.
+
+Shortcuts:
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+U, Ctrl+P, Ctrl+T | Copy the username, password or verification code of the open item |
+| Ctrl+F | Search |
+| Ctrl+N | New item |
+| Ctrl+G | Password generator |
+| F5 | Sync |
+| Ctrl+L | Lock |
 
 On Windows, VaultDesk can also sit in the system tray. Turn on **Close to tray**, **Start with Windows** and **Start in the tray** in Settings. Opening VaultDesk again brings the running window forward.
 

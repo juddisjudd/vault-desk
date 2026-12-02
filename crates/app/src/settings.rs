@@ -699,6 +699,12 @@ impl SettingsPage {
                             this.set_autostart(true, cx);
                         }
                     });
+                let on_top = Self::toggle("always-on-top", settings.always_on_top, false, cx, |_, v, _, cx| {
+                    state::update_settings(cx, |s| s.always_on_top = v)
+                });
+                let minimize = Self::toggle("minimize-on-copy", settings.minimize_on_copy, false, cx, |_, v, _, cx| {
+                    state::update_settings(cx, |s| s.minimize_on_copy = v)
+                });
                 vec![
                     row("Show icon in the system tray", None, tray, cx),
                     row(
@@ -709,6 +715,13 @@ impl SettingsPage {
                     ),
                     row("Start with Windows", None, autostart, cx),
                     row("Start in the tray", Some("Applies when Windows starts VaultDesk.".into()), start_hidden, cx),
+                    row("Keep VaultDesk on top of other windows", None, on_top, cx),
+                    row(
+                        "Minimize after copying",
+                        Some("Gets VaultDesk out of the way when you paste.".into()),
+                        minimize,
+                        cx,
+                    ),
                 ]
             }
             Section::Security => {
@@ -718,7 +731,28 @@ impl SettingsPage {
                 let clip = segmented("clip", &CLIPBOARD_CHOICES, settings.clipboard_clear_seconds, cx, |v, _, cx| {
                     state::update_settings(cx, |s| s.clipboard_clear_seconds = v)
                 });
-                vec![row("Lock after inactivity", None, lock, cx), row("Clear copied passwords after", None, clip, cx)]
+                let mut rows = vec![row("Lock after inactivity", None, lock, cx)];
+                if platform::NATIVE_HOOKS {
+                    let system =
+                        Self::toggle("lock-with-system", settings.lock_with_system, false, cx, |_, v, _, cx| {
+                            state::update_settings(cx, |s| s.lock_with_system = v)
+                        });
+                    rows.push(row("Lock when Windows locks or sleeps", None, system, cx));
+                }
+                rows.push(row("Clear copied passwords after", None, clip, cx));
+                if platform::NATIVE_HOOKS {
+                    let capture =
+                        Self::toggle("allow-capture", settings.allow_screen_capture, false, cx, |_, v, _, cx| {
+                            state::update_settings(cx, |s| s.allow_screen_capture = v)
+                        });
+                    rows.push(row(
+                        "Allow screenshots and screen sharing",
+                        Some("When off, VaultDesk is left out of screenshots, recordings and shared screens.".into()),
+                        capture,
+                        cx,
+                    ));
+                }
+                rows
             }
             Section::Appearance => {
                 let appearance = segmented("theme", &THEME_CHOICES, settings.theme, cx, |v, window, cx| {

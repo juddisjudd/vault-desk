@@ -4,19 +4,22 @@ use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use vault_desk_core::generator::{MAX_LENGTH, MIN_LENGTH, PasswordOptions, generate_password};
+use vault_desk_core::health::{self, Strength};
 
 use crate::state;
-use crate::ui::{Ico, btn, copy_value, icon, mono_font};
+use crate::ui::{Ico, btn, copy_value, icon, mono_font, strength_meter};
 
 pub struct GeneratorPanel {
     options: PasswordOptions,
     value: String,
+    strength: Option<Strength>,
 }
 
 impl GeneratorPanel {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let options = state::settings(cx).generator;
-        Self { value: generate_password(&options), options }
+        let value = generate_password(&options);
+        Self { strength: health::strength(&value, &[]), value, options }
     }
 
     fn update_options(&mut self, f: impl FnOnce(&mut PasswordOptions), cx: &mut Context<Self>) {
@@ -33,6 +36,7 @@ impl GeneratorPanel {
 
     fn regenerate(&mut self, cx: &mut Context<Self>) {
         self.value = generate_password(&self.options);
+        self.strength = health::strength(&self.value, &[]);
         cx.notify();
     }
 }
@@ -74,6 +78,7 @@ impl Render for GeneratorPanel {
                         }),
                     )),
             )
+            .child(strength_meter(self.strength, cx).px_1())
             .child(
                 h_flex()
                     .gap_1()

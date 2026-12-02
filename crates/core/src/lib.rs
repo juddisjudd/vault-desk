@@ -2,6 +2,7 @@ pub mod api;
 pub mod crypto;
 pub mod error;
 pub mod generator;
+pub mod health;
 mod json;
 pub mod session;
 pub mod store;

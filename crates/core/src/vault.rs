@@ -201,6 +201,7 @@ pub struct VaultItem {
     pub favorite: bool,
     pub reprompt: bool,
     pub deleted: bool,
+    pub archived_date: Option<String>,
     pub editable: bool,
     pub view_password: bool,
     pub revision_date: String,
@@ -242,6 +243,10 @@ impl VaultItem {
 
     pub fn matches(&self, query_lower: &str) -> bool {
         query_lower.is_empty() || query_lower.split_whitespace().all(|word| self.search_text.contains(word))
+    }
+
+    pub fn is_archived(&self) -> bool {
+        self.archived_date.is_some()
     }
 
     pub fn primary_uri(&self) -> Option<&str> {
@@ -328,6 +333,15 @@ impl ItemDraft {
             password_history: Vec::new(),
         }
     }
+
+    pub fn clone_of(item: &VaultItem) -> Self {
+        Self {
+            id: None,
+            name: format!("{} - Clone", item.name),
+            password_history: item.password_history.clone(),
+            ..Self::from_item(item)
+        }
+    }
 }
 
 pub struct Vault {
@@ -340,6 +354,7 @@ pub struct Vault {
     pub organizations: Vec<Organization>,
     pub collections: Vec<Collection>,
     pub items: Vec<VaultItem>,
+    pub supports_archive: bool,
     raw_profile: Value,
     raw_folders: HashMap<String, Value>,
     raw_collections: Vec<Value>,
@@ -396,6 +411,7 @@ impl Vault {
             organizations,
             collections: Vec::new(),
             items: Vec::new(),
+            supports_archive: false,
             raw_profile: profile.clone(),
             raw_folders: HashMap::new(),
             raw_collections: sync.get("collections").and_then(Value::as_array).cloned().unwrap_or_default(),
@@ -418,6 +434,7 @@ impl Vault {
         for cipher in sync.get("ciphers").and_then(Value::as_array).into_iter().flatten() {
             let Some(id) = str_field(cipher, "id") else { continue };
             if let Some(item) = vault.decrypt_cipher(cipher) {
+                vault.supports_archive |= cipher.get("archivedDate").is_some();
                 vault.items.push(item);
                 vault.raw_ciphers.insert(id, cipher.clone());
             }
@@ -533,6 +550,7 @@ impl Vault {
             favorite: raw.get("favorite").and_then(Value::as_bool).unwrap_or(false),
             reprompt: raw.get("reprompt").and_then(Value::as_u64).unwrap_or(0) == 1,
             deleted: raw.get("deletedDate").is_some_and(|v| !v.is_null()),
+            archived_date: str_field(raw, "archivedDate"),
             editable: raw.get("edit").and_then(Value::as_bool).unwrap_or(true),
             view_password: raw.get("viewPassword").and_then(Value::as_bool).unwrap_or(true),
             revision_date: str_field(raw, "revisionDate").unwrap_or_default(),
@@ -556,6 +574,7 @@ impl Vault {
     pub fn upsert_raw_cipher(&mut self, raw: Value) -> Option<String> {
         let id = str_field(&raw, "id")?;
         let item = self.decrypt_cipher(&raw)?;
+        self.supports_archive |= raw.get("archivedDate").is_some();
         match self.items.iter_mut().find(|i| i.id == id) {
             Some(existing) => *existing = item,
             None => self.items.push(item),
@@ -563,6 +582,20 @@ impl Vault {
         sort_by_name(&mut self.items, |i| &i.name);
         self.raw_ciphers.insert(id.clone(), raw);
         Some(id)
+    }
+
+    pub fn apply_archive(&mut self, id: &str, archived: bool, response: &Value) -> Option<String> {
+        let mut raw = self.raw_ciphers.get(id)?.clone();
+        // Bitwarden answers with a partial cipher, so merge instead of replacing to keep folder and favorite.
+        if let (Some(target), Some(source)) = (raw.as_object_mut(), response.as_object()) {
+            target.extend(source.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        if !archived {
+            raw["archivedDate"] = Value::Null;
+        } else if raw.get("archivedDate").is_none_or(Value::is_null) {
+            raw["archivedDate"] = json!(now_iso());
+        }
+        self.upsert_raw_cipher(raw)
     }
 
     pub fn set_deleted(&mut self, id: &str, deleted: bool) {
@@ -807,6 +840,62 @@ mod tests {
         cache["ciphers"].as_array_mut().unwrap().push(created);
         let reloaded = Vault::from_sync(key.clone(), &cache).unwrap();
         assert_eq!(reloaded.item("c3").unwrap().notes, "body");
+    }
+
+    #[test]
+    fn reads_archive_state_and_keeps_it_on_edit() {
+        let key = SymmetricKey::generate();
+        let mut sync = sync_fixture(&key);
+        assert!(!Vault::from_sync(key.clone(), &sync).unwrap().supports_archive);
+
+        sync["ciphers"][0]["archivedDate"] = json!("2026-11-30T10:00:00Z");
+        sync["ciphers"][1]["archivedDate"] = Value::Null;
+        let vault = Vault::from_sync(key.clone(), &sync).unwrap();
+        assert!(vault.supports_archive);
+        assert!(vault.item("c1").unwrap().is_archived());
+        assert!(!vault.item("c2").unwrap().is_archived());
+
+        let body = vault.build_cipher_request(&ItemDraft::from_item(vault.item("c1").unwrap())).unwrap();
+        assert_eq!(body["archivedDate"], "2026-11-30T10:00:00Z");
+    }
+
+    #[test]
+    fn archive_response_keeps_fields_it_leaves_out() {
+        let key = SymmetricKey::generate();
+        let mut vault = Vault::from_sync(key.clone(), &sync_fixture(&key)).unwrap();
+        let partial = json!({ "id": "c1", "revisionDate": "2026-12-01T00:00:00Z" });
+        vault.apply_archive("c1", true, &partial).unwrap();
+        let item = vault.item("c1").unwrap();
+        assert!(item.is_archived());
+        assert!(item.favorite);
+        assert_eq!(item.folder_id.as_deref(), Some("f1"));
+        assert_eq!(item.revision_date, "2026-12-01T00:00:00Z");
+
+        let full = json!({ "id": "c1", "archivedDate": null });
+        vault.apply_archive("c1", false, &full).unwrap();
+        assert!(!vault.item("c1").unwrap().is_archived());
+        assert!(vault.to_cache()["ciphers"].as_array().unwrap().iter().any(|c| c["archivedDate"].is_null()));
+    }
+
+    #[test]
+    fn clone_is_a_new_item_with_its_own_key() {
+        let key = SymmetricKey::generate();
+        let mut sync = sync_fixture(&key);
+        sync["ciphers"][0]["passwordHistory"] =
+            json!([ { "password": key.encrypt_str("older-pass").unwrap(), "lastUsedDate": "2025-01-01T00:00:00Z" } ]);
+        sync["ciphers"][0]["login"]["fido2Credentials"] = json!([ { "credentialId": "x" } ]);
+        let vault = Vault::from_sync(key.clone(), &sync).unwrap();
+
+        let draft = ItemDraft::clone_of(vault.item("c1").unwrap());
+        assert_eq!(draft.id, None);
+        assert_eq!(draft.name, "GitHub - Clone");
+        let body = vault.build_cipher_request(&draft).unwrap();
+        assert!(body.get("lastKnownRevisionDate").is_none());
+        assert!(body["login"].get("fido2Credentials").is_none());
+        let cipher_key = key.decrypt_key(body["key"].as_str().unwrap()).unwrap();
+        assert_eq!(cipher_key.decrypt_str(body["login"]["password"].as_str().unwrap()).unwrap(), "old-pass");
+        let history = body["passwordHistory"].as_array().unwrap();
+        assert_eq!(cipher_key.decrypt_str(history[0]["password"].as_str().unwrap()).unwrap(), "older-pass");
     }
 
     #[test]

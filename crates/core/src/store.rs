@@ -28,12 +28,16 @@ pub struct Settings {
     pub email: String,
     pub device_id: String,
     pub auto_lock_minutes: u32,
+    pub lock_with_system: bool,
     pub clipboard_clear_seconds: u32,
+    pub allow_screen_capture: bool,
     pub theme: ThemePreference,
     pub generator: PasswordOptions,
     pub tray_icon: bool,
     pub close_to_tray: bool,
     pub start_hidden: bool,
+    pub always_on_top: bool,
+    pub minimize_on_copy: bool,
     pub check_for_updates: bool,
 }
 
@@ -44,12 +48,16 @@ impl Default for Settings {
             email: String::new(),
             device_id: uuid::Uuid::new_v4().to_string(),
             auto_lock_minutes: 15,
+            lock_with_system: true,
             clipboard_clear_seconds: 30,
+            allow_screen_capture: false,
             theme: ThemePreference::Dark,
             generator: PasswordOptions::default(),
             tray_icon: true,
             close_to_tray: false,
             start_hidden: false,
+            always_on_top: false,
+            minimize_on_copy: false,
             check_for_updates: true,
         }
     }
@@ -212,5 +220,15 @@ mod tests {
         assert_eq!(loaded.device_id, device_id);
         assert!(store.load_account().unwrap().is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn older_settings_files_get_safe_defaults() {
+        let s: Settings = serde_json::from_str(r#"{ "auto_lock_minutes": 5, "tray_icon": false }"#).unwrap();
+        assert_eq!(s.auto_lock_minutes, 5);
+        assert!(s.lock_with_system);
+        assert!(!s.allow_screen_capture);
+        assert!(!s.always_on_top);
+        assert!(!s.minimize_on_copy);
     }
 }

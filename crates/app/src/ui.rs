@@ -6,6 +6,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme, Icon, WindowExt};
 use gpui_kit::component::{Sizable, h_flex};
 use gpui_kit::*;
+use vault_desk_core::health::Strength;
 
 pub use gpui_kit::assets::IconName as Ico;
 
@@ -103,6 +104,29 @@ pub fn copy_value(label: &str, value: &str, sensitive: bool, window: &mut Window
         })
         .detach();
     }
+    if state::settings(cx).minimize_on_copy {
+        window.minimize_window();
+    }
+}
+
+pub fn strength_meter(strength: Option<Strength>, cx: &App) -> Div {
+    let theme = cx.theme();
+    let Some(strength) = strength else { return div() };
+    let color = match strength {
+        Strength::VeryWeak | Strength::Weak => theme.danger,
+        Strength::Fair => theme.warning,
+        Strength::Good | Strength::Strong => theme.success,
+    };
+    let filled = strength.level() + 1;
+    h_flex()
+        .gap_2()
+        .items_center()
+        .child(h_flex().gap_1().children(
+            (1..=5u8).map(|i| {
+                div().w(px(18.)).h(px(4.)).rounded_full().bg(if i <= filled { color } else { theme.secondary })
+            }),
+        ))
+        .child(div().text_xs().text_color(color).child(strength.label()))
 }
 
 pub fn error_text(message: impl Into<SharedString>, cx: &App) -> Div {

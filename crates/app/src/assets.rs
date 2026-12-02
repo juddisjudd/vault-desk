@@ -5,9 +5,11 @@ use gpui_kit::{AssetSource, Result, SharedString};
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
+        Archive,
         ArchiveRestore,
         ArrowUpDown,
         CloudOff,
+        CopyPlus,
         CreditCard,
         Dices,
         IdCard,
@@ -17,6 +19,7 @@ gpui_kit::assets::icon_assets!(
         Pencil,
         Server,
         ShieldCheck,
+        ShieldQuestionMark,
         StickyNote,
         Timer,
         Trash,
