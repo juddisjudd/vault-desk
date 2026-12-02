@@ -135,6 +135,7 @@ pub struct TwoFactorProvider {
 pub enum Grant<'a> {
     Password { email: &'a str, password_hash: &'a str },
     Sso { code: &'a str, code_verifier: &'a str, redirect_uri: &'a str },
+    Device { email: &'a str, access_code: &'a str, request_id: &'a str },
 }
 
 #[derive(Clone, Debug)]
@@ -339,6 +340,12 @@ impl ApiClient {
                 ("code_verifier", code_verifier.into()),
                 ("redirect_uri", redirect_uri.into()),
             ],
+            Grant::Device { email, access_code, request_id } => vec![
+                ("grant_type", "password".into()),
+                ("username", email.trim().into()),
+                ("password", access_code.into()),
+                ("authRequest", request_id.into()),
+            ],
         };
         form.extend([
             ("scope", "api offline_access".into()),
@@ -357,7 +364,7 @@ impl ApiClient {
             form.push(("twoFactorRemember", "0".into()));
         }
         let mut req = self.decorate(self.agent.post(self.url("/identity/connect/token")));
-        if let Grant::Password { email, .. } = grant {
+        if let Grant::Password { email, .. } | Grant::Device { email, .. } = grant {
             req = req.header("Auth-Email", URL_SAFE_NO_PAD.encode(email.trim().as_bytes()));
         }
         let (status, body) = Self::read(req.send_form(form.iter().map(|(k, v)| (*k, v.as_str()))))?;
@@ -377,15 +384,57 @@ impl ApiClient {
         Err(Error::Server { status, message })
     }
 
-    pub fn send_email_login(&self, email: &str, password_hash: Option<&str>) -> Result<()> {
+    pub fn send_email_login(&self, email: &str, grant: Grant<'_>) -> Result<()> {
         let req = self.decorate(self.agent.post(self.url("/api/two-factor/send-email-login")));
-        let body = json!({
-            "email": email.trim(),
-            "masterPasswordHash": password_hash,
-            "deviceIdentifier": self.device.identifier,
-        });
+        let mut body = json!({ "email": email.trim(), "deviceIdentifier": self.device.identifier });
+        match grant {
+            Grant::Password { password_hash, .. } => body["masterPasswordHash"] = password_hash.into(),
+            Grant::Device { access_code, request_id, .. } => {
+                body["authRequestId"] = request_id.into();
+                body["authRequestAccessCode"] = access_code.into();
+            }
+            Grant::Sso { .. } => {}
+        }
         let (status, body) = Self::read(req.send_json(body))?;
         if (200..300).contains(&status) { Ok(()) } else { Err(Self::error_from(status, &body)) }
+    }
+
+    pub fn is_known_device(&self, email: &str) -> Result<bool> {
+        let req = self
+            .decorate(self.agent.get(self.url("/api/devices/knowndevice")))
+            .header("X-Request-Email", URL_SAFE_NO_PAD.encode(email.trim().as_bytes()))
+            .header("X-Device-Identifier", &self.device.identifier);
+        let (status, body) = Self::read(req.call())?;
+        if !(200..300).contains(&status) {
+            return Err(Self::error_from(status, &body));
+        }
+        Ok(body.as_bool().unwrap_or(false))
+    }
+
+    pub fn create_auth_request(&self, email: &str, public_key: &str, access_code: &str) -> Result<String> {
+        let req = self.decorate(self.agent.post(self.url("/api/auth-requests")));
+        let body = json!({
+            "email": email.trim(),
+            "publicKey": public_key,
+            "deviceIdentifier": self.device.identifier,
+            "accessCode": access_code,
+            "type": 0,
+        });
+        let (status, body) = Self::read(req.send_json(body))?;
+        if !(200..300).contains(&status) {
+            return Err(Self::error_from(status, &body));
+        }
+        str_field(&body, "id").ok_or_else(|| Error::Protocol("the server gave no login request id".into()))
+    }
+
+    pub fn auth_request_response(&self, id: &str, access_code: &str) -> Result<Value> {
+        let path = format!(
+            "/api/auth-requests/{}/response?code={}",
+            crate::sso::url_encode(id),
+            crate::sso::url_encode(access_code)
+        );
+        let (status, body) = Self::read(self.decorate(self.agent.get(self.url(&path))).call())?;
+        if (200..300).contains(&status) { Ok(body) } else { Err(Self::error_from(status, &body)) }
     }
 
     pub fn sso_prevalidate(&self, identifier: &str) -> Result<String> {

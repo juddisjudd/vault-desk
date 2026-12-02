@@ -77,7 +77,7 @@ pub const MAX_WORDS: usize = 20;
 
 const WORDLIST: &str = include_str!("../data/eff_large_wordlist.txt");
 
-fn words() -> &'static [&'static str] {
+pub(crate) fn words() -> &'static [&'static str] {
     static WORDS: OnceLock<Vec<&'static str>> = OnceLock::new();
     WORDS.get_or_init(|| WORDLIST.lines().filter_map(|line| line.split('\t').nth(1)).map(str::trim).collect())
 }

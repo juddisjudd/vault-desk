@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicBool;
 use crate::api::{
     ApiClient, DeviceInfo, Grant, LoginResponse, ServerInfo, TwoFactorAnswer, TwoFactorKind, TwoFactorProvider,
 };
+use crate::auth_request::{ApprovedKey, AuthRequest};
 use crate::crypto::{KdfParams, MasterKey, SymmetricKey, derive_master_key, normalize_email};
 use crate::error::{Error, Result};
 use crate::sso::{SsoRequest, token_email};
@@ -25,6 +26,7 @@ impl std::fmt::Debug for Session {
 enum Method {
     Password { kdf: KdfParams, master_key: MasterKey, password_hash: String },
     Sso { code: String, code_verifier: String, redirect_uri: String },
+    Device { key: ApprovedKey, access_code: String, request_id: String },
 }
 
 pub struct PendingLogin {
@@ -45,6 +47,12 @@ pub struct SsoLogin {
     api: ApiClient,
     request: SsoRequest,
     email_hint: String,
+}
+
+pub struct DeviceLogin {
+    api: ApiClient,
+    email: String,
+    request: AuthRequest,
 }
 
 pub enum LoginStep {
@@ -108,6 +116,26 @@ impl SsoLogin {
     }
 }
 
+pub fn start_device_login(store: &Store, server_url: &str, device_id: &str, email: &str) -> Result<DeviceLogin> {
+    let api = connect(store, server_url, device_id)?;
+    let email = email.trim().to_string();
+    let request = AuthRequest::create(&api, &email)?;
+    Ok(DeviceLogin { api, email, request })
+}
+
+impl DeviceLogin {
+    pub fn fingerprint(&self) -> &str {
+        &self.request.fingerprint
+    }
+
+    pub fn finish(self, store: &Store, cancel: &AtomicBool) -> Result<LoginStep> {
+        let key = self.request.wait_for_approval(&self.api, cancel)?;
+        let method =
+            Method::Device { key, access_code: self.request.access_code.clone(), request_id: self.request.id.clone() };
+        PendingLogin::new(self.api, self.email, method).begin(store)
+    }
+}
+
 impl PendingLogin {
     fn new(api: ApiClient, email: String, method: Method) -> Self {
         Self { api, email, method, providers: Mutex::new(Vec::new()) }
@@ -117,6 +145,9 @@ impl PendingLogin {
         match &self.method {
             Method::Password { password_hash, .. } => Grant::Password { email: &self.email, password_hash },
             Method::Sso { code, code_verifier, redirect_uri } => Grant::Sso { code, code_verifier, redirect_uri },
+            Method::Device { access_code, request_id, .. } => {
+                Grant::Device { email: &self.email, access_code, request_id }
+            }
         }
     }
 
@@ -144,12 +175,25 @@ impl PendingLogin {
     fn complete(&self, store: &Store, resp: LoginResponse) -> Result<LoginStep> {
         match &self.method {
             Method::Password { kdf, master_key, .. } => {
-                finish_login(store, self.api.clone(), &self.email, *kdf, master_key, resp)
+                let user_key = master_key.decrypt_user_key(&resp.protected_user_key)?;
+                finish_login(store, self.api.clone(), &self.email, *kdf, user_key, resp)
                     .map(|s| LoginStep::Done(Box::new(s)))
             }
             Method::Sso { .. } => {
                 let email = token_email(&resp.access_token).unwrap_or_else(|| self.email.clone());
                 Ok(LoginStep::MasterPassword(Box::new(SsoUnlock { api: self.api.clone(), email, resp })))
+            }
+            Method::Device { key, .. } => {
+                let user_key = match key {
+                    ApprovedKey::User(key) => key.clone(),
+                    ApprovedKey::Master(master_key) => master_key.decrypt_user_key(&resp.protected_user_key)?,
+                };
+                let kdf = match resp.kdf {
+                    Some(kdf) => kdf,
+                    None => self.api.prelogin(&self.email)?,
+                };
+                finish_login(store, self.api.clone(), &self.email, kdf, user_key, resp)
+                    .map(|s| LoginStep::Done(Box::new(s)))
             }
         }
     }
@@ -173,11 +217,7 @@ impl PendingLogin {
                     .into(),
             ));
         }
-        let password_hash = match &self.method {
-            Method::Password { password_hash, .. } => Some(password_hash.as_str()),
-            Method::Sso { .. } => None,
-        };
-        self.api.send_email_login(&self.email, password_hash)
+        self.api.send_email_login(&self.email, self.grant())
     }
 
     pub fn submit(&self, store: &Store, answer: &TwoFactorAnswer) -> Result<LoginStep> {
@@ -221,12 +261,12 @@ impl SsoUnlock {
             None => self.api.prelogin(&self.email)?,
         };
         let master_key = derive_master_key(password, &self.email, &kdf)?;
-        match master_key.decrypt_user_key(&self.resp.protected_user_key) {
+        let user_key = match master_key.decrypt_user_key(&self.resp.protected_user_key) {
+            Ok(key) => key,
             Err(Error::MacMismatch | Error::Crypto(_)) => return Err(Error::WrongPassword),
             Err(e) => return Err(e),
-            Ok(_) => {}
-        }
-        finish_login(store, self.api.clone(), &self.email, kdf, &master_key, self.resp.clone())
+        };
+        finish_login(store, self.api.clone(), &self.email, kdf, user_key, self.resp.clone())
     }
 }
 
@@ -235,10 +275,9 @@ fn finish_login(
     api: ApiClient,
     email: &str,
     kdf: KdfParams,
-    master_key: &MasterKey,
+    user_key: SymmetricKey,
     resp: LoginResponse,
 ) -> Result<Session> {
-    let user_key = master_key.decrypt_user_key(&resp.protected_user_key)?;
     store.set_secret("refresh-token", &resp.refresh_token)?;
     let sync = api.sync()?;
     let vault = Vault::from_sync(user_key, &sync)?;

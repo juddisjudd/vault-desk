@@ -28,7 +28,7 @@ VaultDesk updates itself. When a new version is out, a dot appears on the settin
 
 ## What it does
 
-- Logs in with your master password (PBKDF2 or Argon2id), or through your organization's single sign-on (SSO). Two-step login works with an authenticator app, an email code, a YubiKey, a security key (FIDO2/WebAuthn) or Duo.
+- Logs in with your master password (PBKDF2 or Argon2id), with your organization's single sign-on (SSO), or by approving the login on another device. Two-step login works with an authenticator app, an email code, a YubiKey, a security key (FIDO2/WebAuthn) or Duo.
 - Shows, searches, creates, clones, edits and deletes logins, cards, identities, secure notes and SSH keys, with folders, collections, favorites, archive and trash.
 - Shows live verification codes (TOTP) and keeps password history.
 - Attaches files to items. Files are encrypted on your computer before they upload, up to 500 MB each.
@@ -78,7 +78,9 @@ Shortcuts:
 
 On Windows, VaultDesk can also sit in the system tray. Turn on **Close to tray**, **Start with Windows** and **Start in the tray** in Settings. Opening VaultDesk again brings the running window forward.
 
-## Single sign-on, security keys and Duo
+## Other ways to log in
+
+**Log in with device.** Enter your email and click **Log in with device**. VaultDesk shows a phrase of five words. Approve the request in a Bitwarden app where you are logged in, such as the mobile app or the browser extension. First check that it shows the same phrase. This works only on a computer that has logged in to the account before, so log in once with your master password first.
 
 **SSO.** Click **Log in with SSO**. On Bitwarden, enter your organization's SSO identifier first; Vaultwarden does not need one. Sign in in the browser that opens. The browser then returns you to VaultDesk through `http://localhost:8065` (or a free port up to 8070). Enter your master password to finish: SSO proves who you are, and the master password decrypts your vault. If your account has no master password yet, log in to the web vault once to set one.
 
@@ -123,7 +125,7 @@ The uninstaller asks whether to delete this data. To delete it yourself, run `va
 
 ## Not supported yet
 
-- Passwordless login requests (log in with device)
+- Approving login requests from other devices (VaultDesk can send them, not approve them)
 - Creating items inside organizations
 - Items in Bitwarden's newer "blob" format (accounts on V2 encryption)
 

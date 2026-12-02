@@ -1,4 +1,5 @@
 pub mod api;
+pub mod auth_request;
 pub mod crypto;
 pub mod error;
 pub mod generator;

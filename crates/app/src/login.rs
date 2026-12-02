@@ -13,7 +13,9 @@ use vault_desk_core::two_factor::{SecurityKeyRequest, duo_auth_url, duo_token};
 use vault_desk_core::{Error, Result};
 
 use crate::app::AppView;
-use crate::ui::{Ico, brand_mark, btn, error_text, field, field_icon, icon, vaultwarden_mark, vaultwarden_wordmark};
+use crate::ui::{
+    Ico, brand_mark, btn, error_text, field, field_icon, icon, mono_font, vaultwarden_mark, vaultwarden_wordmark,
+};
 use crate::{platform, security_key, state};
 
 const CF_ID: &str = "CF-Access-Client-Id";
@@ -32,6 +34,11 @@ enum SsoStage {
     Identifier(Entity<InputState>),
     Waiting { cancel: Arc<AtomicBool>, url: String },
     Unlock { pending: Arc<SsoUnlock>, password: Entity<InputState> },
+}
+
+struct DeviceWait {
+    cancel: Arc<AtomicBool>,
+    phrase: SharedString,
 }
 
 pub struct LoginView {
@@ -53,6 +60,7 @@ pub struct LoginView {
     error: Option<SharedString>,
     two_factor: Option<TwoFactorStep>,
     sso: Option<SsoStage>,
+    device: Option<DeviceWait>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -155,6 +163,7 @@ impl LoginView {
             error: message,
             two_factor: None,
             sso: None,
+            device: None,
             _subscriptions: subs,
         }
     }
@@ -276,6 +285,9 @@ impl LoginView {
             }
             Some(SsoStage::Waiting { .. }) => return,
             None => {}
+        }
+        if self.device.is_some() {
+            return;
         }
         if self.two_factor.is_some() {
             self.submit_two_factor(window, cx);
@@ -566,6 +578,7 @@ impl LoginView {
 
     fn back(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_two_factor();
+        self.cancel_device_login();
         if let Some(SsoStage::Waiting { cancel, .. }) = self.sso.take() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -573,6 +586,78 @@ impl LoginView {
         self.error = None;
         self.password.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
+    }
+
+    fn cancel_device_login(&mut self) {
+        if let Some(wait) = self.device.take() {
+            wait.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn begin_device_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let url = match self.save_connection(cx) {
+            Ok(url) => url,
+            Err(e) => {
+                self.error = Some(e.to_string().into());
+                cx.notify();
+                return;
+            }
+        };
+        let email = Self::value(&self.email, cx);
+        if email.is_empty() || !email.contains('@') {
+            self.error = Some("Enter the email address of your account.".into());
+            self.email.update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        let store = state::store(cx);
+        let device_id = state::settings(cx).device_id.clone();
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            session::start_device_login(&store, &url, &device_id, &email).map(|login| (login, store))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let started = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match started {
+                    Ok((login, store)) => this.wait_for_device(login, store, window, cx),
+                    Err(Error::CloudflareAccess) => this.cloudflare_detected(true, window, cx),
+                    Err(e) => this.error = Some(friendly(&e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn wait_for_device(
+        &mut self,
+        login: session::DeviceLogin,
+        store: vault_desk_core::store::Store,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.device = Some(DeviceWait { cancel: cancel.clone(), phrase: login.fingerprint().to_string().into() });
+        let flag = cancel.clone();
+        let task = cx.background_spawn(async move { login.finish(&store, &flag) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.device.as_ref().is_some_and(|w| Arc::ptr_eq(&w.cancel, &cancel)) {
+                    return;
+                }
+                this.device = None;
+                this.handle_step(result, window, cx);
+            });
+        })
+        .detach();
     }
 
     fn begin_sso(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -825,13 +910,55 @@ impl LoginView {
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit(window, cx))),
                     )
                     .child(
-                        btn("sso")
-                            .ghost()
-                            .label("Log in with SSO")
-                            .w_full()
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.begin_sso(window, cx))),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                btn("device-login")
+                                    .ghost()
+                                    .label("Log in with device")
+                                    .flex_1()
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.begin_device_login(window, cx)
+                                    })),
+                            )
+                            .child(
+                                btn("sso").ghost().label("Log in with SSO").flex_1().disabled(self.busy).on_click(
+                                    cx.listener(|this, _: &ClickEvent, window, cx| this.begin_sso(window, cx)),
+                                ),
+                            ),
                     ),
+            )
+    }
+
+    fn render_device_wait(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let wait = self.device.as_ref().expect("device wait");
+        let theme = cx.theme();
+        v_flex()
+            .gap_3()
+            .child(div().px_1().text_sm().text_color(theme.muted_foreground).child(
+                "VaultDesk sent a login request to your other devices. Approve it on one of them, after you check that it shows this phrase:",
+            ))
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(theme.radius)
+                    .bg(theme.secondary)
+                    .font_family(mono_font(cx))
+                    .child(wait.phrase.clone()),
+            )
+            .child(div().px_1().text_sm().text_color(theme.muted_foreground).child("Waiting for approval…"))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(btn("device-back").ghost().small().label("Back").on_click(cx.listener(Self::back)))
+                    .child(btn("device-resend").ghost().small().label("Send again").on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| {
+                            this.cancel_device_login();
+                            this.begin_device_login(window, cx);
+                        },
+                    ))),
             )
     }
 
@@ -996,6 +1123,8 @@ impl Render for LoginView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body: AnyElement = if self.sso.is_some() {
             self.render_sso(cx).into_any_element()
+        } else if self.device.is_some() {
+            self.render_device_wait(cx).into_any_element()
         } else if self.two_factor.is_some() {
             self.render_two_factor(cx).into_any_element()
         } else {

@@ -93,6 +93,12 @@ pub fn stretch_secret(secret: [u8; 32]) -> SymmetricKey {
 }
 
 impl MasterKey {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let key: [u8; 32] =
+            bytes.try_into().map_err(|_| Error::Crypto(format!("unexpected master key length {}", bytes.len())))?;
+        Ok(MasterKey(key))
+    }
+
     pub fn password_hash(&self, password: &str) -> String {
         let mut out = [0u8; 32];
         pbkdf2::pbkdf2_hmac::<Sha256>(&self.0, password.as_bytes(), 1, &mut out);
