@@ -26,6 +26,8 @@ pub enum Error {
     Locked,
     #[error("Storage error: {0}")]
     Storage(String),
+    #[error("{0}")]
+    Unsupported(String),
     #[error("Unexpected server response: {0}")]
     Protocol(String),
 }

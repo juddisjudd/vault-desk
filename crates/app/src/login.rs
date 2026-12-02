@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::checkbox::Checkbox;
@@ -7,12 +8,13 @@ use gpui_kit::component::{ActiveTheme, Disableable, Sizable, StyledExt, h_flex, 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use vault_desk_core::api::{Header, ServerInfo, TwoFactorAnswer, TwoFactorKind};
-use vault_desk_core::session::{self, LoginStep, PendingLogin};
+use vault_desk_core::session::{self, LoginStep, PendingLogin, SsoUnlock};
+use vault_desk_core::two_factor::{SecurityKeyRequest, duo_auth_url, duo_token};
 use vault_desk_core::{Error, Result};
 
 use crate::app::AppView;
-use crate::state;
 use crate::ui::{Ico, brand_mark, btn, error_text, field, field_icon, icon, vaultwarden_mark, vaultwarden_wordmark};
+use crate::{platform, security_key, state};
 
 const CF_ID: &str = "CF-Access-Client-Id";
 const CF_SECRET: &str = "CF-Access-Client-Secret";
@@ -23,6 +25,13 @@ struct TwoFactorStep {
     code: Entity<InputState>,
     remember: bool,
     email_status: Option<SharedString>,
+    duo_opened: Option<bool>,
+}
+
+enum SsoStage {
+    Identifier(Entity<InputState>),
+    Waiting { cancel: Arc<AtomicBool>, url: String },
+    Unlock { pending: Arc<SsoUnlock>, password: Entity<InputState> },
 }
 
 pub struct LoginView {
@@ -43,6 +52,7 @@ pub struct LoginView {
     checked_url: Option<String>,
     error: Option<SharedString>,
     two_factor: Option<TwoFactorStep>,
+    sso: Option<SsoStage>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -144,6 +154,7 @@ impl LoginView {
             checked_url: None,
             error: message,
             two_factor: None,
+            sso: None,
             _subscriptions: subs,
         }
     }
@@ -253,6 +264,19 @@ impl LoginView {
         if self.busy {
             return;
         }
+        match &self.sso {
+            Some(SsoStage::Identifier(input)) => {
+                let identifier = Self::value(input, cx);
+                self.start_sso(identifier, window, cx);
+                return;
+            }
+            Some(SsoStage::Unlock { .. }) => {
+                self.submit_sso_unlock(window, cx);
+                return;
+            }
+            Some(SsoStage::Waiting { .. }) => return,
+            None => {}
+        }
         if self.two_factor.is_some() {
             self.submit_two_factor(window, cx);
             return;
@@ -289,17 +313,50 @@ impl LoginView {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                match result {
-                    Ok(LoginStep::Done(session)) => this.finish(*session, window, cx),
-                    Ok(LoginStep::TwoFactor(pending)) => this.start_two_factor(Arc::from(pending), window, cx),
-                    Err(Error::CloudflareAccess) => this.cloudflare_detected(true, window, cx),
-                    Err(e) => this.error = Some(friendly(&e)),
-                }
-                cx.notify();
+                this.handle_step(result, window, cx);
             });
         })
         .detach();
+    }
+
+    fn handle_step(&mut self, result: Result<LoginStep>, window: &mut Window, cx: &mut Context<Self>) {
+        self.busy = false;
+        match result {
+            Ok(LoginStep::Done(session)) => {
+                self.leave_two_factor();
+                self.finish(*session, window, cx);
+            }
+            Ok(LoginStep::TwoFactor(pending)) => {
+                self.sso = None;
+                self.start_two_factor(Arc::from(pending), window, cx);
+            }
+            Ok(LoginStep::MasterPassword(unlock)) => {
+                self.leave_two_factor();
+                self.show_sso_unlock(Arc::from(unlock), window, cx);
+            }
+            Err(e @ (Error::TwoFactorRequired(_) | Error::Server { .. })) if self.two_factor.is_some() => {
+                let reason = match &e {
+                    Error::Server { message, .. } => format!(" ({message})"),
+                    _ => String::new(),
+                };
+                self.error = Some(match self.two_factor.as_ref().map(|s| s.kind) {
+                    Some(TwoFactorKind::Duo | TwoFactorKind::OrganizationDuo) => {
+                        if let Some(step) = self.two_factor.as_mut() {
+                            step.duo_opened = None;
+                        }
+                        format!("Duo did not confirm the login{reason}. Open Duo and try again.").into()
+                    }
+                    Some(TwoFactorKind::WebAuthn) => {
+                        format!("The security key was not accepted{reason}. Try again.").into()
+                    }
+                    _ if reason.is_empty() => "That code did not work. Try again.".into(),
+                    _ => friendly(&e),
+                })
+            }
+            Err(Error::CloudflareAccess) => self.cloudflare_detected(true, window, cx),
+            Err(e) => self.error = Some(friendly(&e)),
+        }
+        cx.notify();
     }
 
     fn finish(&mut self, session: vault_desk_core::session::Session, window: &mut Window, cx: &mut Context<Self>) {
@@ -310,9 +367,16 @@ impl LoginView {
         });
     }
 
+    fn leave_two_factor(&mut self) {
+        if self.two_factor.take().is_some_and(|s| s.duo_opened.is_some()) {
+            platform::release_link_scheme();
+        }
+    }
+
     fn start_two_factor(&mut self, pending: Arc<PendingLogin>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(kind) = pending.providers.iter().map(|p| p.kind).find(|k| k.is_supported()) else {
-            let names: Vec<&str> = pending.providers.iter().map(|p| p.kind.label()).collect();
+        let providers = pending.providers();
+        let Some(kind) = providers.iter().map(|p| p.kind).find(|k| k.is_supported()) else {
+            let names: Vec<&str> = providers.iter().map(|p| p.kind.label()).collect();
             self.error = Some(
                 format!(
                     "This account uses {} for two-step login, which VaultDesk does not support yet. Add an authenticator app or email in your web vault.",
@@ -322,32 +386,116 @@ impl LoginView {
             );
             return;
         };
-        let code = cx.new(|cx| InputState::new(window, cx).placeholder("123456"));
+        let code = cx.new(|cx| InputState::new(window, cx));
         self._subscriptions.push(cx.subscribe_in(&code, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 this.submit(window, cx);
             }
         }));
-        code.update(cx, |s, cx| s.focus(window, cx));
-        self.two_factor = Some(TwoFactorStep { pending, kind, code, remember: false, email_status: None });
-        if kind == TwoFactorKind::Email {
-            self.send_email_code(cx);
-        }
+        self.two_factor =
+            Some(TwoFactorStep { pending, kind, code, remember: false, email_status: None, duo_opened: None });
+        self.prepare_method(false, window, cx);
     }
 
     fn select_method(&mut self, kind: TwoFactorKind, window: &mut Window, cx: &mut Context<Self>) {
         let Some(step) = self.two_factor.as_mut() else { return };
         step.kind = kind;
         step.email_status = None;
+        self.error = None;
+        self.prepare_method(true, window, cx);
+        cx.notify();
+    }
+
+    // Picking Duo or a security key by hand starts it at once; as the first method shown it waits for a click.
+    fn prepare_method(&mut self, chosen: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(step) = self.two_factor.as_mut() else { return };
+        let placeholder = match step.kind {
+            TwoFactorKind::Duo | TwoFactorKind::OrganizationDuo => "Paste the browser address",
+            _ => "123456",
+        };
         step.code.update(cx, |s, cx| {
             s.set_value("", window, cx);
+            s.set_placeholder(placeholder, window, cx);
             s.focus(window, cx);
         });
-        self.error = None;
-        if kind == TwoFactorKind::Email {
-            self.send_email_code(cx);
+        match step.kind {
+            TwoFactorKind::Email => self.send_email_code(cx),
+            TwoFactorKind::WebAuthn if chosen => self.use_security_key(window, cx),
+            TwoFactorKind::Duo | TwoFactorKind::OrganizationDuo if chosen => self.open_duo(cx),
+            _ => {}
         }
+    }
+
+    fn provider_data(&self, kind: TwoFactorKind) -> Option<serde_json::Value> {
+        let step = self.two_factor.as_ref()?;
+        step.pending.providers().into_iter().find(|p| p.kind == kind).map(|p| p.data)
+    }
+
+    fn use_security_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(step) = self.two_factor.as_ref() else { return };
+        let request = self
+            .provider_data(TwoFactorKind::WebAuthn)
+            .ok_or_else(|| "The server sent no security key challenge.".to_string())
+            .and_then(|data| {
+                SecurityKeyRequest::from_options(&data, step.pending.server_url()).map_err(|e| e.to_string())
+            });
+        let request = match request {
+            Ok(r) => r,
+            Err(e) => {
+                self.error = Some(e.into());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(parent) = platform::window_handle(window) else { return };
+        let (pending, remember) = (step.pending.clone(), step.remember);
+        let store = state::store(cx);
+        self.busy = true;
+        self.error = None;
         cx.notify();
+        let task = cx.background_spawn(async move {
+            let assertion = security_key::get_assertion(parent, &request).map_err(Error::Unsupported)?;
+            let token = assertion.token(&request.client_data_json);
+            pending.submit(&store, &TwoFactorAnswer { kind: TwoFactorKind::WebAuthn, token, remember })
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| this.handle_step(result, window, cx));
+        })
+        .detach();
+    }
+
+    fn open_duo(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self.two_factor.as_ref().map(|s| s.kind) else { return };
+        let Some(url) = self.provider_data(kind).as_ref().and_then(duo_auth_url) else {
+            self.error = Some(
+                "This account uses the older Duo prompt, which VaultDesk does not support. Ask your administrator to turn on the Duo Universal Prompt."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        };
+        let linked = platform::claim_link_scheme();
+        if let Some(step) = self.two_factor.as_mut() {
+            step.duo_opened = Some(linked);
+        }
+        self.error = None;
+        cx.open_url(&url);
+        cx.notify();
+    }
+
+    pub fn handle_link(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let waiting_for_duo = self
+            .two_factor
+            .as_ref()
+            .is_some_and(|s| matches!(s.kind, TwoFactorKind::Duo | TwoFactorKind::OrganizationDuo));
+        if waiting_for_duo && !self.busy && link.starts_with("bitwarden://duo-callback") {
+            match duo_token(link) {
+                Some(token) => self.send_two_factor(token, window, cx),
+                None => self.error = Some("Duo sent back an incomplete answer. Open Duo and try again.".into()),
+            }
+            cx.notify();
+        }
     }
 
     fn send_email_code(&mut self, cx: &mut Context<Self>) {
@@ -361,9 +509,9 @@ impl LoginView {
                 if let Some(step) = this.two_factor.as_mut() {
                     let hint = step
                         .pending
-                        .providers
-                        .iter()
-                        .find_map(|p| p.email_hint.clone())
+                        .providers()
+                        .into_iter()
+                        .find_map(|p| p.email_hint)
                         .unwrap_or_else(|| step.pending.email().to_string());
                     step.email_status = Some(match result {
                         Ok(()) => format!("Code sent to {hint}.").into(),
@@ -379,12 +527,29 @@ impl LoginView {
 
     fn submit_two_factor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(step) = self.two_factor.as_ref() else { return };
-        let token = step.code.read(cx).value().trim().to_string();
-        if token.is_empty() {
-            self.error = Some("Enter the code.".into());
-            cx.notify();
-            return;
+        let input = step.code.read(cx).value().trim().to_string();
+        match step.kind {
+            TwoFactorKind::WebAuthn => self.use_security_key(window, cx),
+            TwoFactorKind::Duo | TwoFactorKind::OrganizationDuo if input.is_empty() => self.open_duo(cx),
+            TwoFactorKind::Duo | TwoFactorKind::OrganizationDuo => match duo_token(&input) {
+                Some(token) => self.send_two_factor(token, window, cx),
+                None => {
+                    self.error = Some(
+                        "That address has no Duo answer. Copy the whole address of the page Duo showed last.".into(),
+                    );
+                    cx.notify();
+                }
+            },
+            _ if input.is_empty() => {
+                self.error = Some("Enter the code.".into());
+                cx.notify();
+            }
+            _ => self.send_two_factor(input, window, cx),
         }
+    }
+
+    fn send_two_factor(&mut self, token: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(step) = self.two_factor.as_ref() else { return };
         let answer = TwoFactorAnswer { kind: step.kind, token, remember: step.remember };
         let pending = step.pending.clone();
         let store = state::store(cx);
@@ -394,11 +559,80 @@ impl LoginView {
         let task = cx.background_spawn(async move { pending.submit(&store, &answer) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| this.handle_step(result, window, cx));
+        })
+        .detach();
+    }
+
+    fn back(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_two_factor();
+        if let Some(SsoStage::Waiting { cancel, .. }) = self.sso.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.busy = false;
+        self.error = None;
+        self.password.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn begin_sso(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if let Err(e) = self.save_connection(cx) {
+            self.error = Some(e.to_string().into());
+            cx.notify();
+            return;
+        }
+        let saved = state::settings(cx).sso_identifier.clone();
+        if self.server_info.as_ref().is_some_and(|i| i.is_vaultwarden()) {
+            self.start_sso(saved, window, cx);
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("SSO identifier").default_value(saved));
+        self._subscriptions.push(cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.submit(window, cx);
+            }
+        }));
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.error = None;
+        self.sso = Some(SsoStage::Identifier(input));
+        cx.notify();
+    }
+
+    fn start_sso(&mut self, identifier: String, window: &mut Window, cx: &mut Context<Self>) {
+        let url = match self.save_connection(cx) {
+            Ok(url) => url,
+            Err(e) => {
+                self.error = Some(e.to_string().into());
+                cx.notify();
+                return;
+            }
+        };
+        if !identifier.is_empty() {
+            let saved = identifier.clone();
+            state::update_settings(cx, move |s| s.sso_identifier = saved);
+        }
+        let email = Self::value(&self.email, cx);
+        let store = state::store(cx);
+        let device_id = state::settings(cx).device_id.clone();
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            session::start_sso(&store, &url, &device_id, &identifier, &email).map(|login| (login, store))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let started = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
-                match result {
-                    Ok(session) => this.finish(session, window, cx),
-                    Err(Error::TwoFactorRequired(_)) => this.error = Some("That code did not work. Try again.".into()),
+                match started {
+                    Ok((login, store)) => this.wait_for_sso(login, store, window, cx),
+                    Err(Error::CloudflareAccess) => {
+                        this.sso = None;
+                        this.cloudflare_detected(true, window, cx);
+                    }
                     Err(e) => this.error = Some(friendly(&e)),
                 }
                 cx.notify();
@@ -407,11 +641,81 @@ impl LoginView {
         .detach();
     }
 
-    fn back(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.two_factor = None;
+    fn wait_for_sso(
+        &mut self,
+        login: session::SsoLogin,
+        store: vault_desk_core::store::Store,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let url = login.authorize_url().to_string();
+        let cancel = Arc::new(AtomicBool::new(false));
+        cx.open_url(&url);
+        self.sso = Some(SsoStage::Waiting { cancel: cancel.clone(), url });
+        let flag = cancel.clone();
+        let task = cx.background_spawn(async move { login.finish(&store, &flag) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let current = matches!(&this.sso, Some(SsoStage::Waiting { cancel: c, .. }) if Arc::ptr_eq(c, &cancel));
+                if !current {
+                    return;
+                }
+                if result.is_err() {
+                    this.sso = None;
+                }
+                this.handle_step(result, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn show_sso_unlock(&mut self, pending: Arc<SsoUnlock>, window: &mut Window, cx: &mut Context<Self>) {
+        let password = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Master password"));
+        self._subscriptions.push(cx.subscribe_in(
+            &password,
+            window,
+            |this: &mut Self, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.submit(window, cx);
+                }
+            },
+        ));
+        password.update(cx, |s, cx| s.focus(window, cx));
+        self.sso = Some(SsoStage::Unlock { pending, password });
+    }
+
+    fn submit_sso_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(SsoStage::Unlock { pending, password }) = &self.sso else { return };
+        let secret = password.read(cx).value().to_string();
+        if secret.is_empty() {
+            self.error = Some("Enter your master password.".into());
+            cx.notify();
+            return;
+        }
+        let pending = pending.clone();
+        let store = state::store(cx);
+        self.busy = true;
         self.error = None;
-        self.password.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
+        let task = cx.background_spawn(async move { pending.unlock(&store, &secret) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(session) => {
+                        if let Some(SsoStage::Unlock { password, .. }) = &this.sso {
+                            password.update(cx, |s, cx| s.set_value("", window, cx));
+                        }
+                        this.finish(session, window, cx);
+                    }
+                    Err(e) => this.error = Some(friendly(&e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_cloudflare(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -510,44 +814,135 @@ impl LoginView {
                 ),
             )
             .child(
-                btn("login")
-                    .primary()
-                    .label("Log in")
-                    .w_full()
-                    .loading(self.busy)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit(window, cx))),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        btn("login")
+                            .primary()
+                            .label("Log in")
+                            .w_full()
+                            .loading(self.busy)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit(window, cx))),
+                    )
+                    .child(
+                        btn("sso")
+                            .ghost()
+                            .label("Log in with SSO")
+                            .w_full()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.begin_sso(window, cx))),
+                    ),
             )
     }
+
+    fn render_sso(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let note = |text: SharedString| div().px_1().text_sm().text_color(muted).child(text);
+        let back = btn("sso-back").ghost().small().label("Back").on_click(cx.listener(Self::back));
+        match self.sso.as_ref().expect("sso stage") {
+            SsoStage::Identifier(input) => v_flex()
+                .gap_3()
+                .child(note("Enter your organization's SSO identifier. Your administrator can give it to you.".into()))
+                .child(field(input).aria_label("SSO identifier").prefix(field_icon(Ico::Building, cx)))
+                .child(
+                    btn("sso-continue")
+                        .primary()
+                        .label("Continue")
+                        .w_full()
+                        .mt_2()
+                        .loading(self.busy)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit(window, cx))),
+                )
+                .child(h_flex().child(back)),
+            SsoStage::Waiting { url, .. } => {
+                let url = url.clone();
+                v_flex()
+                    .gap_3()
+                    .child(note(
+                        "Finish signing in in your browser. VaultDesk continues by itself when you are done.".into(),
+                    ))
+                    .child(
+                        btn("sso-reopen")
+                            .label("Open the browser again")
+                            .w_full()
+                            .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url)),
+                    )
+                    .child(
+                        h_flex()
+                            .child(btn("sso-cancel").ghost().small().label("Cancel").on_click(cx.listener(Self::back))),
+                    )
+            }
+            SsoStage::Unlock { pending, password } => v_flex()
+                .gap_3()
+                .child(note(
+                    format!("Signed in as {}. Enter your master password to decrypt your vault.", pending.email())
+                        .into(),
+                ))
+                .child(field(password).aria_label("Master password").prefix(field_icon(Ico::Lock, cx)).mask_toggle())
+                .child(
+                    btn("sso-unlock")
+                        .primary()
+                        .label("Unlock")
+                        .w_full()
+                        .mt_2()
+                        .loading(self.busy)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit(window, cx))),
+                )
+                .child(h_flex().child(back)),
+        }
+    }
+
     fn render_two_factor(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let step = self.two_factor.as_ref().expect("two-factor step");
         let theme = cx.theme();
         let supported: Vec<TwoFactorKind> =
-            step.pending.providers.iter().map(|p| p.kind).filter(|k| k.is_supported()).collect();
+            step.pending.providers().into_iter().map(|p| p.kind).filter(|k| k.is_supported()).collect();
+        let is_duo = matches!(step.kind, TwoFactorKind::Duo | TwoFactorKind::OrganizationDuo);
+        let is_key = step.kind == TwoFactorKind::WebAuthn;
         let prompt: SharedString = match (&step.email_status, step.kind) {
             (Some(status), TwoFactorKind::Email) => status.clone(),
             (_, TwoFactorKind::Authenticator) => "Code from your authenticator app".into(),
             (_, TwoFactorKind::Email) => "Code from your email".into(),
             (_, TwoFactorKind::YubiKey) => "Touch your YubiKey".into(),
+            (_, TwoFactorKind::WebAuthn) if self.busy => "Follow the Windows prompt to use your security key.".into(),
+            (_, TwoFactorKind::WebAuthn) => "Use the security key you added to your account.".into(),
+            _ if is_duo => match step.duo_opened {
+                None => "Approve the login with Duo in your browser.".into(),
+                Some(true) => "Approve the login in Duo. VaultDesk continues by itself when Duo is done. \
+                    If it does not, paste the browser's address here."
+                    .into(),
+                Some(false) => {
+                    "Approve the login in Duo. Then copy the address of the browser page and paste it here.".into()
+                }
+            },
             _ => "Enter your code".into(),
         };
         let methods = (supported.len() > 1).then(|| {
-            h_flex().gap_1().children(supported.iter().map(|&kind| {
+            h_flex().gap_1().flex_wrap().children(supported.iter().map(|&kind| {
                 let active = kind == step.kind;
                 btn(SharedString::from(format!("method-{}", kind.code())))
                     .small()
                     .label(kind.label())
                     .when(active, |b| b.primary())
                     .when(!active, |b| b.ghost())
+                    .disabled(self.busy)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.select_method(kind, window, cx)))
             }))
         });
         let is_email = step.kind == TwoFactorKind::Email;
+        let action = match (is_key, is_duo, step.duo_opened) {
+            (true, _, _) => "Use security key",
+            (_, true, None) => "Open Duo",
+            _ => "Continue",
+        };
+        let show_field = !is_key && !(is_duo && step.duo_opened.is_none());
+        let field_label = if is_duo { "Browser address" } else { "Verification code" };
 
         v_flex()
             .gap_3()
             .children(methods)
             .child(div().px_1().text_sm().text_color(theme.muted_foreground).child(prompt))
-            .child(field(&step.code).large().aria_label("Verification code"))
+            .when(show_field, |el| el.child(field(&step.code).large().aria_label(field_label)))
             .child(
                 Checkbox::new("remember")
                     .cursor_pointer()
@@ -563,7 +958,7 @@ impl LoginView {
             .child(
                 btn("verify")
                     .primary()
-                    .label("Continue")
+                    .label(action)
                     .w_full()
                     .mt_2()
                     .loading(self.busy)
@@ -582,6 +977,16 @@ impl LoginView {
                                 .disabled(self.busy)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send_email_code(cx))),
                         )
+                    })
+                    .when(is_duo && step.duo_opened.is_some(), |row| {
+                        row.child(
+                            btn("reopen-duo")
+                                .ghost()
+                                .small()
+                                .label("Open Duo again")
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_duo(cx))),
+                        )
                     }),
             )
     }
@@ -589,7 +994,9 @@ impl LoginView {
 
 impl Render for LoginView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body: AnyElement = if self.two_factor.is_some() {
+        let body: AnyElement = if self.sso.is_some() {
+            self.render_sso(cx).into_any_element()
+        } else if self.two_factor.is_some() {
             self.render_two_factor(cx).into_any_element()
         } else {
             self.render_credentials(cx).into_any_element()

@@ -9,9 +9,11 @@ pub mod notifications;
 pub mod quick_unlock;
 pub mod sends;
 pub mod session;
+pub mod sso;
 pub mod store;
 pub mod totp;
 pub mod transfer;
+pub mod two_factor;
 pub mod update;
 pub mod vault;
 

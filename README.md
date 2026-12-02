@@ -28,7 +28,7 @@ VaultDesk updates itself. When a new version is out, a dot appears on the settin
 
 ## What it does
 
-- Logs in with your master password (PBKDF2 or Argon2id). Two-step login works with an authenticator app, an email code or a YubiKey.
+- Logs in with your master password (PBKDF2 or Argon2id), or through your organization's single sign-on (SSO). Two-step login works with an authenticator app, an email code, a YubiKey, a security key (FIDO2/WebAuthn) or Duo.
 - Shows, searches, creates, clones, edits and deletes logins, cards, identities, secure notes and SSH keys, with folders, collections, favorites, archive and trash.
 - Shows live verification codes (TOTP) and keeps password history.
 - Attaches files to items. Files are encrypted on your computer before they upload, up to 500 MB each.
@@ -78,6 +78,14 @@ Shortcuts:
 
 On Windows, VaultDesk can also sit in the system tray. Turn on **Close to tray**, **Start with Windows** and **Start in the tray** in Settings. Opening VaultDesk again brings the running window forward.
 
+## Single sign-on, security keys and Duo
+
+**SSO.** Click **Log in with SSO**. On Bitwarden, enter your organization's SSO identifier first; Vaultwarden does not need one. Sign in in the browser that opens. The browser then returns you to VaultDesk through `http://localhost:8065` (or a free port up to 8070). Enter your master password to finish: SSO proves who you are, and the master password decrypts your vault. If your account has no master password yet, log in to the web vault once to set one.
+
+**Security keys.** Click **Use security key**. Windows shows its own dialog, where you touch the key or use a phone.
+
+**Duo.** VaultDesk opens Duo in your browser. When you approve the login, Duo opens a `bitwarden://` link, and VaultDesk continues by itself. If the Bitwarden desktop app is installed, that link opens Bitwarden instead. In that case, copy the address of the last browser page and paste it into VaultDesk. VaultDesk only supports the Duo Universal Prompt.
+
 ## Servers behind Cloudflare Access
 
 Cloudflare Access shows a browser login page to every request, so desktop apps can't get through. A service token fixes this. Setup takes about 10 minutes.
@@ -108,13 +116,14 @@ Export asks for your master password. It includes your personal items, not organ
 | Sign-in token, Cloudflare token, "remember this device" token | Windows Credential Manager, under `VaultDesk` | Windows credential store |
 | PIN and Windows Hello unlock keys | Windows Credential Manager, under `VaultDesk` | Encrypted with your PIN or a Windows Hello key. Deleted when you log out |
 | Website icons | `%APPDATA%\VaultDesk\icons` | Not encrypted. Deleted when you log out |
+| `bitwarden://` link handler | `HKEY_CURRENT_USER\Software\Classes\bitwarden` | Added only while VaultDesk waits for Duo, and only when no other app owns the link. Removed after |
 | Decrypted vault | Memory, only while unlocked | Keys are wiped when the vault locks |
 
 The uninstaller asks whether to delete this data. To delete it yourself, run `vault-desk.exe --purge-data`.
 
 ## Not supported yet
 
-- Duo, security keys (FIDO2/WebAuthn), SSO and passwordless login requests
+- Passwordless login requests (log in with device)
 - Creating items inside organizations
 - Items in Bitwarden's newer "blob" format (accounts on V2 encryption)
 

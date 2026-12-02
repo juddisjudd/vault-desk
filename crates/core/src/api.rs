@@ -106,16 +106,20 @@ impl TwoFactorKind {
         match self {
             Self::Authenticator => "Authenticator app",
             Self::Email => "Email",
-            Self::Duo | Self::OrganizationDuo => "Duo",
+            Self::Duo => "Duo",
+            Self::OrganizationDuo => "Duo (organization)",
             Self::YubiKey => "YubiKey OTP",
-            Self::U2f | Self::WebAuthn => "Security key (FIDO2)",
+            Self::U2f | Self::WebAuthn => "Security key",
             Self::Remember => "Remembered device",
             Self::Other(_) => "Unknown method",
         }
     }
 
     pub fn is_supported(self) -> bool {
-        matches!(self, Self::Authenticator | Self::Email | Self::YubiKey)
+        matches!(
+            self,
+            Self::Authenticator | Self::Email | Self::YubiKey | Self::WebAuthn | Self::Duo | Self::OrganizationDuo
+        )
     }
 }
 
@@ -123,6 +127,14 @@ impl TwoFactorKind {
 pub struct TwoFactorProvider {
     pub kind: TwoFactorKind,
     pub email_hint: Option<String>,
+    #[serde(default)]
+    pub data: Value,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Grant<'a> {
+    Password { email: &'a str, password_hash: &'a str },
+    Sso { code: &'a str, code_verifier: &'a str, redirect_uri: &'a str },
 }
 
 #[derive(Clone, Debug)]
@@ -309,25 +321,32 @@ impl ApiClient {
         parse_kdf(&body).ok_or_else(|| Error::Protocol("prelogin response had no KDF settings".into()))
     }
 
-    pub fn login_password(
+    pub fn login(
         &self,
-        email: &str,
-        password_hash: &str,
+        grant: Grant<'_>,
         two_factor: Option<&TwoFactorAnswer>,
         remember_token: Option<&str>,
     ) -> Result<LoginResponse> {
-        let email = email.trim();
-        let device_type = self.device.kind.to_string();
-        let mut form: Vec<(&str, String)> = vec![
-            ("grant_type", "password".into()),
-            ("username", email.into()),
-            ("password", password_hash.into()),
+        let mut form: Vec<(&str, String)> = match grant {
+            Grant::Password { email, password_hash } => vec![
+                ("grant_type", "password".into()),
+                ("username", email.trim().into()),
+                ("password", password_hash.into()),
+            ],
+            Grant::Sso { code, code_verifier, redirect_uri } => vec![
+                ("grant_type", "authorization_code".into()),
+                ("code", code.into()),
+                ("code_verifier", code_verifier.into()),
+                ("redirect_uri", redirect_uri.into()),
+            ],
+        };
+        form.extend([
             ("scope", "api offline_access".into()),
             ("client_id", CLIENT_NAME.into()),
-            ("deviceType", device_type),
+            ("deviceType", self.device.kind.to_string()),
             ("deviceIdentifier", self.device.identifier.clone()),
             ("deviceName", self.device.name.clone()),
-        ];
+        ]);
         if let Some(answer) = two_factor {
             form.push(("twoFactorToken", answer.token.trim().replace(' ', "")));
             form.push(("twoFactorProvider", answer.kind.code().to_string()));
@@ -337,9 +356,10 @@ impl ApiClient {
             form.push(("twoFactorProvider", TwoFactorKind::Remember.code().to_string()));
             form.push(("twoFactorRemember", "0".into()));
         }
-        let req = self
-            .decorate(self.agent.post(self.url("/identity/connect/token")))
-            .header("Auth-Email", URL_SAFE_NO_PAD.encode(email.as_bytes()));
+        let mut req = self.decorate(self.agent.post(self.url("/identity/connect/token")));
+        if let Grant::Password { email, .. } = grant {
+            req = req.header("Auth-Email", URL_SAFE_NO_PAD.encode(email.trim().as_bytes()));
+        }
         let (status, body) = Self::read(req.send_form(form.iter().map(|(k, v)| (*k, v.as_str()))))?;
         if (200..300).contains(&status) {
             let login = parse_login(&body)?;
@@ -357,7 +377,7 @@ impl ApiClient {
         Err(Error::Server { status, message })
     }
 
-    pub fn send_email_login(&self, email: &str, password_hash: &str) -> Result<()> {
+    pub fn send_email_login(&self, email: &str, password_hash: Option<&str>) -> Result<()> {
         let req = self.decorate(self.agent.post(self.url("/api/two-factor/send-email-login")));
         let body = json!({
             "email": email.trim(),
@@ -366,6 +386,15 @@ impl ApiClient {
         });
         let (status, body) = Self::read(req.send_json(body))?;
         if (200..300).contains(&status) { Ok(()) } else { Err(Self::error_from(status, &body)) }
+    }
+
+    pub fn sso_prevalidate(&self, identifier: &str) -> Result<String> {
+        let query = format!("/identity/sso/prevalidate?domainHint={}", crate::sso::url_encode(identifier.trim()));
+        let (status, body) = Self::read(self.decorate(self.agent.get(self.url(&query))).call())?;
+        if !(200..300).contains(&status) {
+            return Err(Self::error_from(status, &body));
+        }
+        str_field(&body, "token").ok_or_else(|| Error::Protocol("the server gave no SSO token".into()))
     }
 
     fn refresh(&self, refresh: &str) -> Result<String> {
@@ -714,13 +743,20 @@ pub fn parse_kdf(body: &Value) -> Option<KdfParams> {
 
 fn parse_login(body: &Value) -> Result<LoginResponse> {
     let missing = |what: &str| Error::Protocol(format!("login response had no {what}"));
+    let has_master_password = body.pointer("/userDecryptionOptions/hasMasterPassword").and_then(Value::as_bool);
     let protected_user_key = str_field(body, "key")
         .or_else(|| {
             body.pointer("/userDecryptionOptions/masterPasswordUnlock/masterKeyEncryptedUserKey")
                 .and_then(Value::as_str)
                 .map(String::from)
         })
-        .ok_or_else(|| missing("encrypted user key"))?;
+        .ok_or_else(|| match has_master_password {
+            Some(false) => Error::Unsupported(
+                "This account has no master password yet. Log in to the web vault once to set one, then try again."
+                    .into(),
+            ),
+            _ => missing("encrypted user key"),
+        })?;
     Ok(LoginResponse {
         access_token: str_field(body, "access_token").ok_or_else(|| missing("access token"))?,
         refresh_token: str_field(body, "refresh_token").ok_or_else(|| missing("refresh token"))?,
@@ -755,12 +791,9 @@ fn parse_two_factor(body: &Value) -> Option<Vec<TwoFactorProvider>> {
         codes
             .into_iter()
             .map(|code| {
-                let email_hint = details
-                    .and_then(|m| m.get(&code.to_string()))
-                    .and_then(|d| d.get("email"))
-                    .and_then(Value::as_str)
-                    .map(String::from);
-                TwoFactorProvider { kind: TwoFactorKind::from_code(code), email_hint }
+                let data = details.and_then(|m| m.get(&code.to_string())).cloned().unwrap_or(Value::Null);
+                let email_hint = data.get("email").and_then(Value::as_str).map(String::from);
+                TwoFactorProvider { kind: TwoFactorKind::from_code(code), email_hint, data }
             })
             .collect(),
     )

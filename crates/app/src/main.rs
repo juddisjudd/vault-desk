@@ -13,6 +13,7 @@ mod live_sync;
 mod login;
 mod platform;
 mod quick_unlock;
+mod security_key;
 mod send_form;
 mod settings;
 mod state;
@@ -64,9 +65,11 @@ fn main() {
     };
 
     let (show_tx, show_rx) = std::sync::mpsc::channel();
-    let Some(_instance) = platform::claim_single_instance(profile.as_deref(), show_tx) else {
+    let link = std::env::args().skip(1).find(|a| a.starts_with("bitwarden://"));
+    let Some(_instance) = platform::claim_single_instance(profile.as_deref(), link, show_tx) else {
         return;
     };
+    platform::release_link_scheme();
 
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx: &mut App| {
         gpui_kit::init(cx);

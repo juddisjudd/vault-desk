@@ -28,6 +28,7 @@ pub enum ThemePreference {
 pub struct Settings {
     pub server_url: String,
     pub email: String,
+    pub sso_identifier: String,
     pub device_id: String,
     pub auto_lock_minutes: u32,
     pub lock_with_system: bool,
@@ -52,6 +53,7 @@ impl Default for Settings {
         Self {
             server_url: String::new(),
             email: String::new(),
+            sso_identifier: String::new(),
             device_id: uuid::Uuid::new_v4().to_string(),
             auto_lock_minutes: 15,
             lock_with_system: true,

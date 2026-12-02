@@ -17,6 +17,8 @@ pub enum SystemEvent {
 #[cfg(windows)]
 mod imp {
     use std::cell::RefCell;
+    use std::io::{Read, Write};
+    use std::os::windows::io::FromRawHandle;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -24,8 +26,14 @@ mod imp {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, GetLastError, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM,
+    };
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_INBOUND;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
     use windows_sys::Win32::System::Power::RegisterSuspendResumeNotification;
     use windows_sys::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
     use windows_sys::Win32::System::Threading::{
@@ -39,12 +47,13 @@ mod imp {
         WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
     };
     use winreg::RegKey;
-    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER};
 
     use super::{SystemEvent, TrayCommand};
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_VALUE: &str = "VaultDesk";
+    const LINK_SCHEME_KEY: &str = r"Software\Classes\bitwarden";
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -55,6 +64,10 @@ mod imp {
             RawWindowHandle::Win32(h) => Some(h.hwnd.get() as _),
             _ => None,
         }
+    }
+
+    pub fn window_handle(window: &Window) -> Option<isize> {
+        hwnd(window).map(|h| h as isize)
     }
 
     pub fn hide_window(window: &Window) {
@@ -189,14 +202,22 @@ mod imp {
         _mutex: windows_sys::Win32::Foundation::HANDLE,
     }
 
-    // Holds the instance mutex for the life of the process; a second launch signals this one to show itself.
-    pub fn claim_single_instance(profile: Option<&str>, show: mpsc::Sender<()>) -> Option<Instance> {
+    // Holds the instance mutex for the life of the process; a second launch hands over its link and shows this one.
+    pub fn claim_single_instance(
+        profile: Option<&str>,
+        link: Option<String>,
+        messages: mpsc::Sender<Option<String>>,
+    ) -> Option<Instance> {
         let suffix = profile.map(|p| format!("-{p}")).unwrap_or_default();
         let mutex_name = wide(&format!("Local\\VaultDesk{suffix}-instance"));
         let event_name = wide(&format!("Local\\VaultDesk{suffix}-show"));
+        let pipe_name = format!(r"\\.\pipe\VaultDesk{suffix}-link");
         unsafe {
             let mutex = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
             if GetLastError() == ERROR_ALREADY_EXISTS {
+                if let Some(link) = link {
+                    send_link(&pipe_name, &link);
+                }
                 let event = OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr());
                 if !event.is_null() {
                     AllowSetForegroundWindow(ASFW_ANY);
@@ -205,14 +226,96 @@ mod imp {
                 return None;
             }
             let event = CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr()) as usize;
+            let shows = messages.clone();
             std::thread::spawn(move || {
                 loop {
-                    if WaitForSingleObject(event as _, INFINITE) != 0 || show.send(()).is_err() {
+                    if WaitForSingleObject(event as _, INFINITE) != 0 || shows.send(None).is_err() {
                         break;
                     }
                 }
             });
+            std::thread::spawn(move || serve_links(&pipe_name, messages));
             Some(Instance { _mutex: mutex })
+        }
+    }
+
+    fn send_link(pipe_name: &str, link: &str) {
+        for _ in 0..10 {
+            if let Ok(mut pipe) = std::fs::OpenOptions::new().write(true).open(pipe_name) {
+                let _ = pipe.write_all(link.as_bytes());
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        log::error!("could not hand the link to the running VaultDesk");
+    }
+
+    fn serve_links(pipe_name: &str, messages: mpsc::Sender<Option<String>>) {
+        let name = wide(pipe_name);
+        loop {
+            let pipe = unsafe {
+                CreateNamedPipeW(
+                    name.as_ptr(),
+                    PIPE_ACCESS_INBOUND,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    0,
+                    4096,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if pipe == INVALID_HANDLE_VALUE {
+                log::error!("link pipe: CreateNamedPipeW failed ({})", unsafe { GetLastError() });
+                return;
+            }
+            let connected =
+                unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) != 0 || GetLastError() == ERROR_PIPE_CONNECTED };
+            let mut file = unsafe { std::fs::File::from_raw_handle(pipe as _) };
+            if !connected {
+                continue;
+            }
+            let mut buf = Vec::new();
+            let _ = (&mut file).take(4096).read_to_end(&mut buf);
+            drop(file);
+            let link = String::from_utf8_lossy(&buf).trim().to_string();
+            if !link.is_empty() && messages.send(Some(link)).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn link_command() -> Option<String> {
+        std::env::current_exe().ok().map(|exe| format!("\"{}\" \"%1\"", exe.display()))
+    }
+
+    // Duo returns through bitwarden://, so take that link type only while waiting, and never from an app that owns it.
+    pub fn claim_link_scheme() -> bool {
+        let Some(command) = link_command() else { return false };
+        let existing = RegKey::predef(HKEY_CLASSES_ROOT)
+            .open_subkey(r"bitwarden\shell\open\command")
+            .and_then(|k| k.get_value::<String, _>(""));
+        if let Ok(existing) = existing {
+            return existing == command;
+        }
+        let register = || -> std::io::Result<()> {
+            let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(LINK_SCHEME_KEY)?;
+            key.set_value("", &"URL:VaultDesk Duo return link")?;
+            key.set_value("URL Protocol", &"")?;
+            let (open, _) = key.create_subkey(r"shell\open\command")?;
+            open.set_value("", &command)
+        };
+        register().map_err(|e| log::error!("could not register the Duo return link: {e}")).is_ok()
+    }
+
+    pub fn release_link_scheme() {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let registered = hkcu
+            .open_subkey(format!(r"{LINK_SCHEME_KEY}\shell\open\command"))
+            .and_then(|k| k.get_value::<String, _>(""))
+            .ok();
+        if registered.is_some() && registered == link_command() {
+            let _ = hkcu.delete_subkey_all(LINK_SCHEME_KEY);
         }
     }
 
@@ -272,6 +375,13 @@ mod imp {
 
     use super::{SystemEvent, TrayCommand};
 
+    pub fn window_handle(_: &Window) -> Option<isize> {
+        None
+    }
+    pub fn claim_link_scheme() -> bool {
+        false
+    }
+    pub fn release_link_scheme() {}
     pub fn hide_window(_: &Window) {}
     pub fn show_window(window: &Window) {
         window.activate_window();
@@ -288,7 +398,11 @@ mod imp {
         Err("not supported on this platform".into())
     }
     pub struct Instance;
-    pub fn claim_single_instance(_: Option<&str>, _: mpsc::Sender<()>) -> Option<Instance> {
+    pub fn claim_single_instance(
+        _: Option<&str>,
+        _: Option<String>,
+        _: mpsc::Sender<Option<String>>,
+    ) -> Option<Instance> {
         Some(Instance)
     }
     pub struct Tray;

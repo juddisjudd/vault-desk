@@ -44,7 +44,7 @@ pub struct AppView {
     screen: Screen,
     last_activity: Instant,
     tray: Option<platform::Tray>,
-    show_requests: mpsc::Receiver<()>,
+    show_requests: mpsc::Receiver<Option<String>>,
     system_events: mpsc::Receiver<SystemEvent>,
     window_flags: Option<(bool, bool)>,
     _ticker: Task<()>,
@@ -53,7 +53,7 @@ pub struct AppView {
 }
 
 impl AppView {
-    pub fn new(show_requests: mpsc::Receiver<()>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(show_requests: mpsc::Receiver<Option<String>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         theme::apply(state::settings(cx).theme, Some(window), cx);
 
         let weak = cx.entity().downgrade();
@@ -135,8 +135,15 @@ impl AppView {
 
     fn poll_platform(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut commands = self.tray.as_ref().map(|t| t.poll()).unwrap_or_default();
-        while self.show_requests.try_recv().is_ok() {
+        let mut links = Vec::new();
+        while let Ok(link) = self.show_requests.try_recv() {
             commands.push(TrayCommand::Show);
+            links.extend(link);
+        }
+        if let Screen::Login(view) = &self.screen {
+            for link in links {
+                view.update(cx, |view, cx| view.handle_link(&link, window, cx));
+            }
         }
         for command in commands {
             match command {
