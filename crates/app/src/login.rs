@@ -12,6 +12,7 @@ use vault_desk_core::session::{self, LoginStep, PendingLogin, SsoUnlock};
 use vault_desk_core::two_factor::{SecurityKeyRequest, duo_auth_url, duo_token};
 use vault_desk_core::{Error, Result};
 
+use crate::accounts;
 use crate::app::AppView;
 use crate::ui::{
     Ico, brand_mark, btn, error_text, field, field_icon, icon, mono_font, vaultwarden_mark, vaultwarden_wordmark,
@@ -43,6 +44,7 @@ struct DeviceWait {
 
 pub struct LoginView {
     app: WeakEntity<AppView>,
+    has_others: bool,
     server: Entity<InputState>,
     email: Entity<InputState>,
     password: Entity<InputState>,
@@ -82,6 +84,13 @@ impl LoginView {
     ) -> Self {
         let settings = state::settings(cx).clone();
         let headers = state::store(cx).load_headers();
+        let saved = state::store(cx).load_account().ok().flatten();
+        let has_others = accounts::has_others(cx);
+        let email_value = match &saved {
+            Some(account) => account.email.clone(),
+            None if has_others => String::new(),
+            None => settings.email.clone(),
+        };
         let header_value = |name: &str| {
             headers.iter().find(|h| h.name.eq_ignore_ascii_case(name)).map(|h| h.value.clone()).unwrap_or_default()
         };
@@ -90,9 +99,9 @@ impl LoginView {
         let server = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://vault.example.com")
-                .default_value(settings.server_url.clone())
+                .default_value(saved.as_ref().map_or(settings.server_url.clone(), |a| a.server_url.clone()))
         });
-        let email = cx.new(|cx| InputState::new(window, cx).placeholder("Email").default_value(settings.email.clone()));
+        let email = cx.new(|cx| InputState::new(window, cx).placeholder("Email").default_value(email_value));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Master password"));
         let cf_id =
             cx.new(|cx| InputState::new(window, cx).placeholder("Client ID").default_value(cf_id_value.clone()));
@@ -145,6 +154,7 @@ impl LoginView {
 
         Self {
             app,
+            has_others,
             server,
             email,
             password,
@@ -1152,7 +1162,13 @@ impl Render for LoginView {
                                 ),
                         ),
                     )
-                    .child(v_flex().gap_3().child(body).children(error)),
+                    .child(v_flex().gap_3().child(body).children(error))
+                    .when(self.has_others, |el| {
+                        el.child(h_flex().justify_center().child(accounts::switcher(
+                            btn("account-switcher").ghost().small().label("Switch account").dropdown_caret(true),
+                            self.app.clone(),
+                        )))
+                    }),
             ),
         )
     }

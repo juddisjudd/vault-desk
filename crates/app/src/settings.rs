@@ -309,11 +309,12 @@ impl SettingsPage {
     }
 
     fn confirm_logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = crate::accounts::logout_title(cx);
         let page = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let page = page.clone();
             alert
-                .title("Log out?")
+                .title(title.clone())
                 .description("This removes the saved copy of your vault from this computer.")
                 .confirm()
                 .ok_text("Log out")
@@ -662,7 +663,7 @@ impl SettingsPage {
             });
             rows.push(row("Check for updates automatically", None, auto, cx));
         }
-        let data_dir = state::store(cx).dir().to_path_buf();
+        let data_dir = state::root(cx).dir().to_path_buf();
         let open_folder = btn("open-data")
             .ghost()
             .small()

@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{ActiveTheme, WindowExt, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use vault_desk_core::session::Session;
+use vault_desk_core::session::{self, Session};
 use vault_desk_core::store::ThemePreference;
 
 use crate::login::LoginView;
@@ -45,6 +46,7 @@ enum Screen {
 
 pub struct AppView {
     screen: Screen,
+    background: HashMap<String, Entity<VaultView>>,
     last_activity: Instant,
     tray: Option<platform::Tray>,
     show_requests: mpsc::Receiver<Option<String>>,
@@ -105,16 +107,11 @@ impl AppView {
             true
         });
 
-        let app = cx.entity().downgrade();
-        let has_account = state::store(cx).load_account().ok().flatten().is_some();
-        let screen = if has_account {
-            Screen::Unlock(cx.new(|cx| UnlockView::new(app, window, cx)))
-        } else {
-            Screen::Login(cx.new(|cx| LoginView::new(app, None, window, cx)))
-        };
+        let screen = Self::first_screen(cx.entity().downgrade(), window, cx);
 
         let mut view = Self {
             screen,
+            background: HashMap::new(),
             last_activity: Instant::now(),
             tray: None,
             show_requests,
@@ -166,18 +163,18 @@ impl AppView {
                     platform::show_window(window);
                     self.touch();
                 }
-                TrayCommand::Lock => self.lock(window, cx),
+                TrayCommand::Lock => self.lock_all(window, cx),
                 TrayCommand::Quit => cx.quit(),
             }
         }
         while let Ok(event) = self.system_events.try_recv() {
             let lock = state::settings(cx).lock_with_system;
             match event {
-                SystemEvent::Locked if lock => self.lock(window, cx),
+                SystemEvent::Locked if lock => self.lock_all(window, cx),
                 SystemEvent::Locked => {}
                 SystemEvent::Suspending(done) => {
                     if lock {
-                        self.lock(window, cx);
+                        self.lock_all(window, cx);
                     }
                     let _ = done.send(());
                 }
@@ -197,17 +194,105 @@ impl AppView {
     }
 
     fn check_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let minutes = state::policies(cx).lock_minutes(state::settings(cx).auto_lock_minutes);
-        if minutes > 0
-            && matches!(self.screen, Screen::Vault(_))
-            && self.last_activity.elapsed() >= Duration::from_secs(minutes as u64 * 60)
+        let (chosen, idle) = (state::settings(cx).auto_lock_minutes, self.last_activity.elapsed());
+        let expired = |view: &Entity<VaultView>, cx: &App| {
+            let minutes = view.read(cx).policies().lock_minutes(chosen);
+            minutes > 0 && idle >= Duration::from_secs(minutes as u64 * 60)
+        };
+        let open = self.background.len();
+        self.background.retain(|_, view| !expired(view, cx));
+        if self.background.len() != open {
+            cx.notify();
+        }
+        if let Screen::Vault(view) = &self.screen
+            && expired(view, cx)
         {
             self.lock(window, cx);
         }
     }
 
+    pub fn unlocked_accounts(&self, cx: &App) -> Vec<String> {
+        let mut ids: Vec<String> = self.background.keys().cloned().collect();
+        if matches!(self.screen, Screen::Vault(_)) {
+            ids.push(state::account_id(cx));
+        }
+        ids
+    }
+
+    fn first_screen(app: WeakEntity<Self>, window: &mut Window, cx: &mut Context<Self>) -> Screen {
+        if state::store(cx).load_account().ok().flatten().is_some() {
+            Screen::Unlock(cx.new(|cx| UnlockView::new(app, window, cx)))
+        } else {
+            Screen::Login(cx.new(|cx| LoginView::new(app, None, window, cx)))
+        }
+    }
+
+    fn leave_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.close_all_dialogs(cx);
+        window.clear_notifications(cx);
+        self.agent.forget_approvals();
+        let id = state::account_id(cx);
+        if let Screen::Vault(view) = &self.screen {
+            self.background.insert(id, view.clone());
+        } else if let Err(e) = session::remove_if_unused(&state::root(cx), &id) {
+            log::error!("removing an unused account slot failed: {e}");
+        }
+    }
+
+    fn open_account(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = state::set_account(cx, id) {
+            log::error!("opening account {id:?} failed: {e}");
+        }
+        self.screen = match self.background.remove(id) {
+            Some(view) => {
+                view.update(cx, |view, cx| view.resume(cx));
+                Screen::Vault(view)
+            }
+            None => Self::first_screen(cx.entity().downgrade(), window, cx),
+        };
+        self.serve_waiting_agent_requests(window, cx);
+        cx.notify();
+    }
+
+    pub fn switch_account(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if id == state::account_id(cx) {
+            return;
+        }
+        self.leave_account(window, cx);
+        self.open_account(id, window, cx);
+    }
+
+    pub fn add_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_account(window, cx);
+        let id = state::root(cx).free_account_id();
+        self.open_account(&id, window, cx);
+    }
+
+    fn drop_duplicates(&mut self, session: &Session, cx: &mut Context<Self>) {
+        let (root, current) = (state::root(cx), state::account_id(cx));
+        let same_server = |url: &str| {
+            url.trim_end_matches('/').eq_ignore_ascii_case(session.account.server_url.trim_end_matches('/'))
+        };
+        for other in root.saved_accounts() {
+            if other.id != current
+                && other.email.eq_ignore_ascii_case(&session.account.email)
+                && same_server(&other.server_url)
+            {
+                self.background.remove(&other.id);
+                if let Ok(store) = root.account_store(&other.id) {
+                    crate::quick_unlock::forget(&store, cx);
+                }
+                if let Err(e) = session::logout(&root, &other.id) {
+                    log::error!("removing a duplicate account failed: {e}");
+                }
+            }
+        }
+    }
+
     pub fn show_vault(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
-        crate::quick_unlock::arm(&session, cx);
+        self.drop_duplicates(&session, cx);
+        let store = state::store(cx);
+        crate::quick_unlock::arm(&session, &store, cx);
         let app = cx.entity().downgrade();
         self.last_activity = Instant::now();
         self.screen = Screen::Vault(cx.new(|cx| VaultView::new(app, session, window, cx)));
@@ -234,7 +319,35 @@ impl AppView {
         cx.notify();
     }
 
-    pub fn show_login(&mut self, message: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn lock_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.background.clear();
+        self.lock(window, cx);
+        cx.notify();
+    }
+
+    pub fn session_ended(
+        &mut self,
+        account_id: &str,
+        message: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if account_id == state::account_id(cx) {
+            self.show_login(message, window, cx);
+        } else if self.background.remove(account_id).is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn session_renewed(&mut self, account_id: &str, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        if account_id == state::account_id(cx) {
+            self.show_vault(session, window, cx);
+        } else if self.background.remove(account_id).is_some() {
+            cx.notify();
+        }
+    }
+
+    fn show_login(&mut self, message: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
         window.close_all_dialogs(cx);
         let app = cx.entity().downgrade();
         self.screen = Screen::Login(cx.new(|cx| LoginView::new(app, message, window, cx)));
@@ -244,12 +357,17 @@ impl AppView {
     }
 
     pub fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(e) = vault_desk_core::session::logout(&state::store(cx)) {
+        let (root, id) = (state::root(cx), state::account_id(cx));
+        crate::quick_unlock::forget(&state::store(cx), cx);
+        if let Err(e) = session::logout(&root, &id) {
             log::error!("logout cleanup failed: {e}");
         }
-        crate::quick_unlock::forget(cx);
-        state::set_policies(cx, Default::default());
-        self.show_login(None, window, cx);
+        window.close_all_dialogs(cx);
+        window.clear_notifications(cx);
+        self.agent.forget_approvals();
+        let next = self.background.keys().next().cloned();
+        let next = next.or_else(|| root.saved_accounts().first().map(|a| a.id.clone())).unwrap_or_default();
+        self.open_account(&next, window, cx);
     }
 
     fn touch(&mut self) {

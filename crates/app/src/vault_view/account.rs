@@ -23,7 +23,7 @@ impl VaultView {
         let api = self.session.api.clone();
         let account = self.session.account.clone();
         let user_key = self.session.vault.user_key().clone();
-        let store = state::store(cx);
+        let store = self.store.clone();
         let device_id = state::settings(cx).device_id.clone();
         let task = cx.background_spawn(async move {
             let protected = session::change_master_password(&api, &account, &user_key, &current, &new, &hint)?;
@@ -39,24 +39,24 @@ impl VaultView {
                 Ok((changed, relogin)) => {
                     let pin = changed.pin.clone();
                     this.session.account = changed;
-                    let app = this.app.clone();
+                    let (app, id) = (this.app.clone(), this.account_id.clone());
                     match relogin {
                         Ok(LoginStep::Done(mut fresh)) => {
                             fresh.account.pin = pin;
-                            if let Err(e) = state::store(cx).save_account(&fresh.account) {
+                            if let Err(e) = this.store.clone().save_account(&fresh.account) {
                                 log::error!("keeping the PIN after a password change failed: {e}");
                             }
                             let message = "Master password changed. Your other devices are logged out.";
                             window.push_notification(Notification::success(message), cx);
                             window.defer(cx, move |window, cx| {
-                                let _ = app.update(cx, |app, cx| app.show_vault(*fresh, window, cx));
+                                let _ = app.update(cx, |app, cx| app.session_renewed(&id, *fresh, window, cx));
                             });
                         }
                         _ => {
                             window.defer(cx, move |window, cx| {
                                 let _ = app.update(cx, |app, cx| {
                                     let message = "Master password changed. Log in with your new password.";
-                                    app.show_login(Some(message.into()), window, cx)
+                                    app.session_ended(&id, Some(message.into()), window, cx)
                                 });
                             });
                         }

@@ -8,6 +8,7 @@ use vault_desk_core::quick_unlock::{self, HelloUnlock};
 use vault_desk_core::session::{self, Session};
 use vault_desk_core::store::AccountState;
 
+use crate::accounts;
 use crate::app::AppView;
 use crate::hello::{self, HelloError};
 use crate::ui::{Ico, brand_mark, btn, error_text, field, icon};
@@ -193,11 +194,12 @@ impl UnlockView {
     }
 
     fn confirm_logout(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let title = accounts::logout_title(cx);
         let app = self.app.clone();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let app = app.clone();
             alert
-                .title("Log out?")
+                .title(title.clone())
                 .description("This removes the saved copy of your vault from this computer. You will need your server, email and master password to log in again.")
                 .confirm()
                 .ok_text("Log out")
@@ -216,8 +218,7 @@ impl Render for UnlockView {
         let theme = cx.theme();
         let account = self.account.as_ref();
         let email = account.map(|a| a.email.clone()).unwrap_or_default();
-        let server = account.map(|a| a.server_url.as_str()).unwrap_or_default();
-        let host = server.trim_start_matches("https://").trim_start_matches("http://").to_string();
+        let host = accounts::host(account.map(|a| a.server_url.as_str()).unwrap_or_default());
         let secret = if self.use_pin {
             field(&self.pin).large().aria_label("PIN").mask_toggle()
         } else {
@@ -236,7 +237,12 @@ impl Render for UnlockView {
                     v_flex().items_center().gap_3().child(brand_mark(56., cx)).child(
                         v_flex()
                             .items_center()
-                            .child(div().text_base().font_medium().child(email))
+                            .child(accounts::switcher(
+                                btn("account-switcher")
+                                    .ghost()
+                                    .child(accounts::trigger_label(email, cx).text_base().font_medium()),
+                                self.app.clone(),
+                            ))
                             .child(div().text_xs().text_color(theme.muted_foreground).child(host)),
                     ),
                 )

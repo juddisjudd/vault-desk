@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod accounts;
 mod app;
 mod assets;
 mod assign;
@@ -31,16 +32,16 @@ use gpui_kit::*;
 use vault_desk_core::store::Store;
 
 fn purge_local_data() -> vault_desk_core::Result<()> {
-    let store = Store::open_default()?;
-    let _ = store.clear_account();
-    hello::delete(store.service());
-    let _ = store.save_headers(&[]);
-    let settings = store.load_settings();
-    if !settings.email.is_empty() {
-        let _ = store.delete_secret(&format!("two-factor-remember:{}", settings.email.trim().to_lowercase()));
+    let root = Store::open_default()?;
+    let last_email = root.load_settings().email;
+    for id in root.account_ids() {
+        let Ok(store) = root.account_store(&id) else { continue };
+        let email = store.load_account().ok().flatten().map(|a| a.email).unwrap_or_default();
+        let _ = vault_desk_core::session::forget_account(&store, &[&email, &last_email]);
+        hello::delete(store.service());
     }
     let _ = platform::set_autostart(false, false);
-    std::fs::remove_dir_all(store.dir())?;
+    std::fs::remove_dir_all(root.dir())?;
     Ok(())
 }
 

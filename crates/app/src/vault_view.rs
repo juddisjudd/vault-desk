@@ -15,12 +15,15 @@ use vault_desk_core::Error;
 use vault_desk_core::health;
 use vault_desk_core::icons;
 use vault_desk_core::notifications::HubEvent;
+use vault_desk_core::policy::Policies;
 use vault_desk_core::quick_unlock::{self, HelloUnlock};
 use vault_desk_core::session::{self, Session};
+use vault_desk_core::store::Store;
 use vault_desk_core::totp;
 use vault_desk_core::transfer::{self, ExportFormat, ExportSet, ImportBundle, Parsed};
 use vault_desk_core::vault::{AttachmentUpload, CustomFieldKind, ItemDraft, ItemKind, VaultItem};
 
+use crate::accounts;
 use crate::app::{AppView, CopyPassword, CopyTotp, CopyUsername, FocusSearch, NewItem, OpenGenerator, SyncNow};
 use crate::assign::AssignPanel;
 use crate::generator::GeneratorPanel;
@@ -126,6 +129,8 @@ enum Guarded {
 
 pub struct VaultView {
     app: WeakEntity<AppView>,
+    store: Store,
+    account_id: String,
     session: Session,
     filter: Filter,
     search: Entity<InputState>,
@@ -217,6 +222,8 @@ impl VaultView {
     }
 
     pub fn new(app: WeakEntity<AppView>, session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = state::store(cx);
+        let account_id = state::account_id(cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let search_sub = cx.subscribe_in(&search, window, |this: &mut Self, input, ev: &InputEvent, _, cx| match ev {
             InputEvent::Change => {
@@ -266,12 +273,14 @@ impl VaultView {
             }));
             live
         });
-        let icons = cx.new(|cx| IconLoader::new(session.api.clone(), state::store(cx).icon_cache()));
+        let icons = cx.new(|_| IconLoader::new(session.api.clone(), store.icon_cache()));
         let icons_sub = icons.clone();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut view = Self {
             app,
+            store,
+            account_id,
             session,
             filter: Filter::All,
             search,
@@ -313,6 +322,14 @@ impl VaultView {
             view.sync(cx);
         }
         view
+    }
+
+    pub fn policies(&self) -> &Policies {
+        &self.session.vault.policies
+    }
+
+    pub fn resume(&mut self, cx: &mut Context<Self>) {
+        state::set_policies(cx, self.session.vault.policies.clone());
     }
 
     #[cfg(debug_assertions)]
@@ -378,7 +395,7 @@ impl VaultView {
         if synced {
             self.session.account.last_sync = Some(jiff::Timestamp::now().to_string());
         }
-        let store = state::store(cx);
+        let store = self.store.clone();
         let cache = self.session.vault.to_cache();
         let account = self.session.account.clone();
         let refresh = self.session.api.refresh_token();
@@ -402,10 +419,11 @@ impl VaultView {
 
     fn handle_api_error(&mut self, e: &Error, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if matches!(e, Error::SessionExpired) {
-            let app = self.app.clone();
+            let (app, id) = (self.app.clone(), self.account_id.clone());
             window.defer(cx, move |window, cx| {
                 let _ = app.update(cx, |app, cx| {
-                    app.show_login(Some("Your session expired. Log in again to keep syncing.".into()), window, cx)
+                    let message = "Your session expired. Log in again to keep syncing.";
+                    app.session_ended(&id, Some(message.into()), window, cx)
                 });
             });
             return true;
@@ -508,9 +526,9 @@ impl VaultView {
 
     fn sync_now(&mut self, _: &SyncNow, _window: &mut Window, cx: &mut Context<Self>) {
         if matches!(&self.sync_error, Some(msg) if msg.starts_with("Session expired")) {
-            let app = self.app.clone();
+            let (app, id) = (self.app.clone(), self.account_id.clone());
             _window.defer(cx, move |window, cx| {
-                let _ = app.update(cx, |app, cx| app.show_login(None, window, cx));
+                let _ = app.update(cx, |app, cx| app.session_ended(&id, None, window, cx));
             });
             return;
         }
@@ -1265,7 +1283,7 @@ impl VaultView {
                 }
                 SettingsEvent::ImportConfirm => this.import_confirm(page.clone(), window, cx),
                 SettingsEvent::SaveConnection(headers) => {
-                    if let Err(e) = state::store(cx).save_headers(headers) {
+                    if let Err(e) = this.store.clone().save_headers(headers) {
                         window.push_notification(Notification::error(e.to_string()), cx);
                         return;
                     }
@@ -1293,7 +1311,7 @@ impl VaultView {
         cx: &mut App,
     ) {
         let pin = self.session.account.pin.as_ref().map(|p| p.ask_on_start);
-        let hello = state::store(cx).hello_unlock().is_some();
+        let hello = self.store.clone().hello_unlock().is_some();
         page.update(cx, |p, cx| p.set_quick_unlock(pin, hello, cx));
         window.push_notification(Notification::success(message).autohide(true), cx);
     }
@@ -1315,12 +1333,12 @@ impl VaultView {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let store = state::store(cx);
+                let store = this.store.clone();
                 let saved = result.and_then(|(setup, wrapped)| {
                     this.session.account.pin = Some(setup);
                     store.save_account(&this.session.account)?;
                     store.save_pin_key(if ask_on_start { None } else { Some(&wrapped) })?;
-                    crate::quick_unlock::set_pin_key(Some(wrapped), cx);
+                    crate::quick_unlock::set_pin_key(&this.store, Some(wrapped), cx);
                     Ok(())
                 });
                 match saved {
@@ -1337,8 +1355,8 @@ impl VaultView {
 
     fn disable_pin(&mut self, page: Entity<SettingsPage>, window: &mut Window, cx: &mut Context<Self>) {
         self.session.account.pin = None;
-        let store = state::store(cx);
-        crate::quick_unlock::set_pin_key(None, cx);
+        let store = self.store.clone();
+        crate::quick_unlock::set_pin_key(&self.store, None, cx);
         if let Err(e) = store.save_account(&self.session.account).and_then(|_| store.save_pin_key(None)) {
             window.push_notification(Notification::error(format!("Could not turn off PIN unlock: {e}")), cx);
             return;
@@ -1349,7 +1367,7 @@ impl VaultView {
     fn enable_hello(&mut self, page: Entity<SettingsPage>, window: &mut Window, cx: &mut Context<Self>) {
         page.update(cx, |p, cx| p.set_hello_busy(true, cx));
         let user_key = self.session.vault.user_key().clone();
-        let store = state::store(cx);
+        let store = self.store.clone();
         let task = cx.background_spawn(async move {
             let challenge = quick_unlock::new_hello_challenge();
             let signature = crate::hello::sign(store.service(), &challenge, true)?;
@@ -1359,7 +1377,7 @@ impl VaultView {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let saved = result.and_then(|hello| {
-                    state::store(cx).save_hello_unlock(Some(&hello)).map_err(|e| HelloError::Failed(e.to_string()))
+                    this.store.clone().save_hello_unlock(Some(&hello)).map_err(|e| HelloError::Failed(e.to_string()))
                 });
                 match saved {
                     Ok(()) => this.quick_unlock_changed(&page, "Windows Hello unlock is on.", window, cx),
@@ -1376,7 +1394,7 @@ impl VaultView {
     }
 
     fn disable_hello(&mut self, page: Entity<SettingsPage>, window: &mut Window, cx: &mut Context<Self>) {
-        let store = state::store(cx);
+        let store = self.store.clone();
         if let Err(e) = store.save_hello_unlock(None) {
             window.push_notification(Notification::error(format!("Could not turn off Windows Hello: {e}")), cx);
             return;
@@ -1857,14 +1875,18 @@ impl VaultView {
             .border_r_1()
             .border_color(theme.sidebar_border)
             .child(
-                h_flex().px_4().h(px(60.)).child(
-                    div()
-                        .min_w_0()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .truncate()
-                        .child(self.session.account.email.clone()),
-                ),
+                h_flex().px_2().h(px(60.)).child(accounts::switcher(
+                    btn("account-switcher")
+                        .ghost()
+                        .w(px(SIDEBAR_W - 16.))
+                        .tooltip(accounts::host(&self.session.account.server_url))
+                        .child(
+                            accounts::trigger_label(self.session.account.email.clone(), cx)
+                                .text_sm()
+                                .text_color(theme.muted_foreground),
+                        ),
+                    self.app.clone(),
+                )),
             )
             .child(div().id("sidebar-scroll").flex_1().overflow_y_scroll().px_2().pb_2().child(nav))
             .child(

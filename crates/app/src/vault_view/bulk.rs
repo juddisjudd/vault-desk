@@ -54,8 +54,8 @@ impl VaultView {
         let policies = self.session.vault.policies.clone();
         if policies.disable_pin_unlock && self.session.account.pin.is_some() {
             self.session.account.pin = None;
-            crate::quick_unlock::set_pin_key(None, cx);
-            let store = state::store(cx);
+            crate::quick_unlock::set_pin_key(&self.store, None, cx);
+            let store = self.store.clone();
             if let Err(e) = store.save_account(&self.session.account).and_then(|_| store.save_pin_key(None)) {
                 log::error!("removing PIN unlock for a policy failed: {e}");
             }
@@ -68,7 +68,9 @@ impl VaultView {
         if let Some(page) = &self.settings {
             page.update(cx, |p, cx| p.set_export_sources(sources, cx));
         }
-        state::set_policies(cx, policies);
+        if state::account_id(cx) == self.account_id {
+            state::set_policies(cx, policies);
+        }
     }
 
     pub(super) fn click_row(&mut self, id: String, modifiers: Modifiers, window: &mut Window, cx: &mut Context<Self>) {

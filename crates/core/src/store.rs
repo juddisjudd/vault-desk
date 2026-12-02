@@ -14,6 +14,8 @@ const KEYRING_SERVICE: &str = "VaultDesk";
 const SETTINGS_FILE: &str = "settings.json";
 const ACCOUNT_FILE: &str = "account.json";
 const CACHE_FILE: &str = "vault-cache.json";
+const ACCOUNTS_DIR: &str = "accounts";
+pub const MAX_ACCOUNTS: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemePreference {
@@ -77,6 +79,7 @@ pub struct Settings {
     pub autotype: bool,
     pub autotype_shortcut: AutotypeShortcut,
     pub autotype_enter: bool,
+    pub active_account: String,
 }
 
 impl Default for Settings {
@@ -107,6 +110,7 @@ impl Default for Settings {
             autotype: false,
             autotype_shortcut: AutotypeShortcut::default(),
             autotype_enter: false,
+            active_account: String::new(),
         }
     }
 }
@@ -121,6 +125,17 @@ pub struct AccountState {
     pub last_sync: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<PinSetup>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedAccount {
+    pub id: String,
+    pub email: String,
+    pub server_url: String,
+}
+
+fn valid_account_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 32 && id.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +163,67 @@ impl Store {
     pub fn open(dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
         Ok(Self { dir, service: KEYRING_SERVICE.to_string() })
+    }
+
+    pub fn account_store(&self, id: &str) -> Result<Store> {
+        if id.is_empty() {
+            return Ok(self.clone());
+        }
+        if !valid_account_id(id) {
+            return Err(Error::Storage(format!("invalid account id {id:?}")));
+        }
+        let dir = self.dir.join(ACCOUNTS_DIR).join(id);
+        std::fs::create_dir_all(&dir)?;
+        Ok(Store { dir, service: format!("{}.{id}", self.service) })
+    }
+
+    pub fn account_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = std::fs::read_dir(self.dir.join(ACCOUNTS_DIR))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|id| valid_account_id(id))
+            .collect();
+        ids.sort();
+        ids.insert(0, String::new());
+        ids
+    }
+
+    pub fn saved_accounts(&self) -> Vec<SavedAccount> {
+        let mut accounts: Vec<SavedAccount> = self
+            .account_ids()
+            .into_iter()
+            .filter_map(|id| {
+                let account = self.account_store(&id).ok()?.load_account().ok().flatten()?;
+                Some(SavedAccount { id, email: account.email, server_url: account.server_url })
+            })
+            .collect();
+        accounts.sort_by(|a, b| (a.email.to_lowercase(), &a.server_url).cmp(&(b.email.to_lowercase(), &b.server_url)));
+        accounts
+    }
+
+    pub fn free_account_id(&self) -> String {
+        if self.load_account().ok().flatten().is_none() {
+            return String::new();
+        }
+        loop {
+            let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+            if !self.dir.join(ACCOUNTS_DIR).join(&id).exists() {
+                return id;
+            }
+        }
+    }
+
+    pub fn remove_account_dir(&self, id: &str) -> Result<()> {
+        if !valid_account_id(id) {
+            return Ok(());
+        }
+        match std::fs::remove_dir_all(self.dir.join(ACCOUNTS_DIR).join(id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 
     fn secret_entry(&self, name: &str) -> Result<keyring::Entry> {
@@ -280,6 +356,37 @@ mod tests {
         assert_eq!(loaded.server_url, "https://vault.example.com");
         assert_eq!(loaded.device_id, device_id);
         assert!(store.load_account().unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_each_account_in_its_own_slot() {
+        let dir = std::env::temp_dir().join(format!("vaultdesk-test-{}", uuid::Uuid::new_v4()));
+        let root = Store::open(dir.clone()).unwrap();
+        let account = |email: &str| AccountState {
+            server_url: "https://vault.example.com".into(),
+            email: email.into(),
+            kdf: KdfParams { kdf: 0, iterations: 600_000, memory: None, parallelism: None },
+            protected_user_key: "2.x".into(),
+            last_sync: None,
+            pin: None,
+        };
+        assert_eq!(root.free_account_id(), "");
+        root.save_account(&account("zoe@example.com")).unwrap();
+        let id = root.free_account_id();
+        assert_eq!(id.len(), 8);
+        let second = root.account_store(&id).unwrap();
+        assert_eq!(second.service(), format!("VaultDesk.{id}"));
+        second.save_account(&account("adam@example.com")).unwrap();
+        let empty = root.free_account_id();
+        root.account_store(&empty).unwrap();
+        let saved = root.saved_accounts();
+        assert_eq!(saved.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["adam@example.com", "zoe@example.com"]);
+        assert_eq!(saved[0].id, id);
+        assert_eq!(saved[1].id, "");
+        assert!(root.account_store("../escape").is_err());
+        root.remove_account_dir(&id).unwrap();
+        assert_eq!(root.saved_accounts().len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -44,6 +44,7 @@ VaultDesk updates itself. When a new version is out, a dot appears on the settin
 - Imports from Bitwarden, 1Password, LastPass, KeePass, Dashlane, Proton Pass and other password managers. Exports Bitwarden JSON and CSV files.
 - Updates within seconds when an item changes on another device, through your server's notification service.
 - Works offline from an encrypted copy on your computer.
+- Keeps up to 5 accounts, on one server or several, and switches between them. See [Other ways to log in](#other-ways-to-log-in).
 
 Your vault is encrypted and decrypted on your computer, with the same protocol as the official Bitwarden apps.
 
@@ -91,6 +92,8 @@ On Windows, VaultDesk can also sit in the system tray. Turn on **Close to tray**
 **SSO.** Click **Log in with SSO**. On Bitwarden, enter your organization's SSO identifier first; Vaultwarden does not need one. Sign in in the browser that opens. The browser then returns you to VaultDesk through `http://localhost:8065` (or a free port up to 8070). Enter your master password to finish: SSO proves who you are, and the master password decrypts your vault. If your account has no master password yet, log in to the web vault once to set one.
 
 **Security keys.** Click **Use security key**. Windows shows its own dialog, where you touch the key or use a phone.
+
+**More than one account.** Click your email at the top of the sidebar, then click **Add account**. You can add up to 5 accounts, on the same server or on different servers. Pick an account in the same menu to switch to it. The menu shows which accounts are unlocked. An account you switch away from stays unlocked until the auto-lock time passes, Windows locks, or you click **Lock all** in the same menu. The lock button and Ctrl+L lock only the account you are looking at. The SSH agent and Autotype use the account you are looking at. Each account keeps its own PIN, Windows Hello and Cloudflare settings. Logging out removes only that account.
 
 **Duo.** VaultDesk opens Duo in your browser. When you approve the login, Duo opens a `bitwarden://` link, and VaultDesk continues by itself. If the Bitwarden desktop app is installed, that link opens Bitwarden instead. In that case, copy the address of the last browser page and paste it into VaultDesk. VaultDesk only supports the Duo Universal Prompt.
 
@@ -198,6 +201,7 @@ As in Bitwarden, owners and admins are exempt from some policies. Vaultwarden do
 | Sign-in token, Cloudflare token, "remember this device" token | Windows Credential Manager, under `VaultDesk` | Windows credential store |
 | PIN and Windows Hello unlock keys | Windows Credential Manager, under `VaultDesk` | Encrypted with your PIN or a Windows Hello key. Deleted when you log out |
 | Website icons | `%APPDATA%\VaultDesk\icons` | Not encrypted. Deleted when you log out |
+| Accounts you add after the first | `%APPDATA%\VaultDesk\accounts\<id>`, and `VaultDesk.<id>` in Windows Credential Manager | The same protection as the first account. Deleted when you log out of that account |
 | `bitwarden://` link handler | `HKEY_CURRENT_USER\Software\Classes\bitwarden` | Added only while VaultDesk waits for Duo, and only when no other app owns the link. Removed after |
 | Decrypted vault | Memory, only while unlocked | Keys are wiped when the vault locks |
 

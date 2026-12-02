@@ -368,6 +368,30 @@ impl Session {
     }
 }
 
-pub fn logout(store: &Store) -> Result<()> {
-    store.clear_account()
+pub fn forget_account(store: &Store, emails: &[&str]) -> Result<()> {
+    for email in emails.iter().filter(|e| !e.trim().is_empty()) {
+        let _ = store.delete_secret(&remember_secret_name(email));
+    }
+    store.clear_account()?;
+    store.save_headers(&[])
+}
+
+pub fn logout(root: &Store, id: &str) -> Result<()> {
+    let store = root.account_store(id)?;
+    if id.is_empty() {
+        return store.clear_account();
+    }
+    let email = store.load_account().ok().flatten().map(|a| a.email).unwrap_or_default();
+    forget_account(&store, &[&email])?;
+    root.remove_account_dir(id)
+}
+
+pub fn remove_if_unused(root: &Store, id: &str) -> Result<()> {
+    if id.is_empty() {
+        return Ok(());
+    }
+    match root.account_store(id)?.load_account() {
+        Ok(None) => logout(root, id),
+        _ => Ok(()),
+    }
 }
