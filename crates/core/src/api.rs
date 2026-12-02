@@ -10,6 +10,7 @@ use crate::crypto::KdfParams;
 use crate::error::{Error, Result};
 use crate::icons::{MAX_ICON_BYTES, looks_like_image};
 use crate::json::{normalize_keys, str_field};
+use crate::sends::PreparedSend;
 use crate::vault::AttachmentUpload;
 
 pub const CLIENT_NAME: &str = "desktop";
@@ -582,23 +583,11 @@ impl ApiClient {
         let attachment_id = str_field(&created, "attachmentId")
             .ok_or_else(|| Error::Protocol("The server did not accept the attachment.".into()))?;
         let sent = match created.get("fileUploadType").and_then(Value::as_u64) {
-            Some(0) => {
-                let boundary = format!("----VaultDesk{}", uuid::Uuid::new_v4().simple());
-                let mut body = format!(
-                    "--{boundary}\r\nContent-Disposition: form-data; name=\"data\"; filename=\"{}\"\r\nContent-Type: application/octet-stream\r\n\r\n",
-                    upload.file_name
-                )
-                .into_bytes();
-                body.extend_from_slice(&upload.data);
-                body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-                let content_type = format!("multipart/form-data; boundary={boundary}");
-                self.authed_with(
-                    "POST",
-                    &format!("/api/ciphers/{cipher_id}/attachment/{attachment_id}"),
-                    Payload::Raw { content_type: &content_type, bytes: &body },
-                )
-                .map(|_| ())
-            }
+            Some(0) => self.post_file(
+                &format!("/api/ciphers/{cipher_id}/attachment/{attachment_id}"),
+                &upload.file_name,
+                &upload.data,
+            ),
             Some(1) => str_field(&created, "url")
                 .ok_or_else(|| Error::Protocol("The server gave no upload link.".into()))
                 .and_then(|url| self.put_azure_blob(&url, &upload.data)),
@@ -609,6 +598,50 @@ impl ApiClient {
             return Err(e);
         }
         Ok(created.get("cipherResponse").cloned().unwrap_or(Value::Null))
+    }
+
+    pub fn create_send(&self, prepared: &PreparedSend) -> Result<Value> {
+        let Some(upload) = &prepared.upload else {
+            return self.authed("POST", "/api/sends", Some(&prepared.body));
+        };
+        let created = self.authed("POST", "/api/sends/file/v2", Some(&prepared.body))?;
+        let send = created.get("sendResponse").cloned().unwrap_or(Value::Null);
+        let send_id =
+            str_field(&send, "id").ok_or_else(|| Error::Protocol("The server did not accept the Send.".into()))?;
+        let file_id = send.get("file").and_then(|f| str_field(f, "id"));
+        let sent = match (created.get("fileUploadType").and_then(Value::as_u64), file_id) {
+            (Some(0), Some(file_id)) => {
+                self.post_file(&format!("/api/sends/{send_id}/file/{file_id}"), &upload.file_name, &upload.data)
+            }
+            (Some(1), _) => str_field(&created, "url")
+                .ok_or_else(|| Error::Protocol("The server gave no upload link.".into()))
+                .and_then(|url| self.put_azure_blob(&url, &upload.data)),
+            (other, _) => Err(Error::Protocol(format!("Unsupported upload type {other:?}."))),
+        };
+        if let Err(e) = sent {
+            let _ = self.delete_send(&send_id);
+            return Err(e);
+        }
+        Ok(send)
+    }
+
+    pub fn update_send(&self, id: &str, body: &Value) -> Result<Value> {
+        self.authed("PUT", &format!("/api/sends/{id}"), Some(body))
+    }
+
+    pub fn remove_send_password(&self, id: &str) -> Result<Value> {
+        self.authed("PUT", &format!("/api/sends/{id}/remove-password"), None)
+    }
+
+    pub fn delete_send(&self, id: &str) -> Result<()> {
+        self.authed("DELETE", &format!("/api/sends/{id}"), None).map(|_| ())
+    }
+
+    fn post_file(&self, path: &str, file_name: &str, data: &[u8]) -> Result<()> {
+        let boundary = format!("----VaultDesk{}", uuid::Uuid::new_v4().simple());
+        let body = multipart_file(&boundary, file_name, data);
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        self.authed_with("POST", path, Payload::Raw { content_type: &content_type, bytes: &body }).map(|_| ())
     }
 
     fn put_azure_blob(&self, url: &str, data: &[u8]) -> Result<()> {
@@ -755,9 +788,26 @@ pub fn extract_error_message(body: &Value) -> Option<String> {
     body.get("error").and_then(Value::as_str).map(String::from)
 }
 
+fn multipart_file(boundary: &str, file_name: &str, data: &[u8]) -> Vec<u8> {
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"data\"; filename=\"{file_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multipart_body_uses_crlf() {
+        let body = multipart_file("XB", "2.a|b|c", b"\x00\x01");
+        let expected: &[u8] = b"--XB\r\nContent-Disposition: form-data; name=\"data\"; filename=\"2.a|b|c\"\r\nContent-Type: application/octet-stream\r\n\r\n\x00\x01\r\n--XB--\r\n";
+        assert_eq!(body, expected);
+    }
 
     #[test]
     fn custom_headers_stay_on_the_own_server() {

@@ -27,11 +27,15 @@ use crate::hello::HelloError;
 use crate::icons::IconLoader;
 use crate::item_form::{FormEvent, ItemForm, kind_icon};
 use crate::live_sync::LiveSync;
+use crate::send_form::SendForm;
 use crate::settings::{ExportUi, ImportUi, SettingsEvent, SettingsPage};
 use crate::state;
 use crate::ui::{
-    Ico, btn, copy_value, dialog_title, error_text, field, field_icon, format_date, icon, mono_font, time_ago,
+    Ico, btn, copy_value, dialog_title, error_text, field, field_icon, format_date, format_size, icon, mono_font,
+    time_ago,
 };
+
+mod sends;
 
 const SIDEBAR_W: f32 = 236.;
 const LIST_W: f32 = 320.;
@@ -49,10 +53,12 @@ enum Filter {
     Kind(ItemKind),
     Folder(Option<String>),
     Collection(String),
+    Sends,
 }
 
 fn filter_matches(filter: &Filter, item: &VaultItem) -> bool {
     match filter {
+        Filter::Sends => false,
         Filter::Trash => item.deleted,
         _ if item.deleted => false,
         Filter::Archive => item.is_archived(),
@@ -126,6 +132,8 @@ pub struct VaultView {
     revealed: HashSet<String>,
     reprompt_passed: HashSet<String>,
     editor: Option<Entity<ItemForm>>,
+    send_selected: Option<String>,
+    send_editor: Option<Entity<SendForm>>,
     settings: Option<Entity<SettingsPage>>,
     pending_import: Option<PendingImport>,
     leak_check: Option<String>,
@@ -166,20 +174,6 @@ fn safe_file_name(name: &str) -> String {
         name.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
     let cleaned = cleaned.trim().trim_end_matches('.');
     if cleaned.is_empty() { "attachment".into() } else { cleaned.into() }
-}
-
-fn format_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        return if bytes == 1 { "1 byte".into() } else { format!("{bytes} bytes") };
-    }
-    let units = ["KB", "MB", "GB"];
-    let mut size = bytes as f64 / 1024.;
-    let mut unit = 0;
-    while size >= 1024. && unit < units.len() - 1 {
-        size /= 1024.;
-        unit += 1;
-    }
-    if size < 10. { format!("{size:.1} {}", units[unit]) } else { format!("{size:.0} {}", units[unit]) }
 }
 
 fn item_avatar(kind: ItemKind, favicon: Option<PathBuf>, glyph: f32, color: Hsla) -> AnyElement {
@@ -277,6 +271,8 @@ impl VaultView {
             revealed: HashSet::new(),
             reprompt_passed: HashSet::new(),
             editor: None,
+            send_selected: None,
+            send_editor: None,
             settings: None,
             pending_import: None,
             leak_check: None,
@@ -517,6 +513,10 @@ impl VaultView {
     }
 
     fn new_item(&mut self, _: &NewItem, window: &mut Window, cx: &mut Context<Self>) {
+        if self.filter == Filter::Sends {
+            self.new_send(window, cx);
+            return;
+        }
         let kind = match self.filter {
             Filter::Kind(k) => k,
             _ => ItemKind::Login,
@@ -1729,6 +1729,12 @@ impl VaultView {
             }
         }
         nav = nav.child(gap());
+        nav = nav.child(self.nav_row(
+            Nav::new("nav-sends", Ico::Send, "Send", self.session.vault.sends.len(), Filter::Sends),
+            None,
+            cx,
+        ));
+        nav = nav.child(gap());
         let archived = n(&Filter::Archive);
         if self.session.vault.supports_archive || archived > 0 {
             nav = nav.child(self.nav_row(
@@ -2599,6 +2605,10 @@ impl Render for VaultView {
             return root.child(div().flex_1().h_full().min_w_0().child(page));
         }
         let root = root.child(self.render_sidebar(cx));
+        if self.filter == Filter::Sends {
+            let pane = self.render_send_pane(cx);
+            return root.child(self.render_send_list(cx)).child(div().flex_1().h_full().min_w_0().child(pane));
+        }
 
         let detail: AnyElement = if let Some(editor) = &self.editor {
             editor.clone().into_any_element()

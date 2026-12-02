@@ -32,6 +32,7 @@ VaultDesk updates itself. When a new version is out, a dot appears on the settin
 - Shows, searches, creates, clones, edits and deletes logins, cards, identities, secure notes and SSH keys, with folders, collections, favorites, archive and trash.
 - Shows live verification codes (TOTP) and keeps password history.
 - Attaches files to items. Files are encrypted on your computer before they upload, up to 500 MB each.
+- Shares text or a file through a Send: a link that stops working on a date you choose, after a number of opens, or when you turn it off. A Send can also need a password.
 - Generates passwords, passphrases and usernames. Usernames can be a random word, a plus-addressed email or an address at your catch-all domain.
 - Rates password strength as you type, and checks a password against known data breaches when you ask.
 - Imports and exports Bitwarden JSON and CSV files.
@@ -43,6 +44,12 @@ Your vault is encrypted and decrypted on your computer, with the same protocol a
 Archive needs a server that supports it. Vaultwarden 1.37.5 does. On servers without it, the Archive view stays hidden.
 
 The breach check uses [Have I Been Pwned](https://haveibeenpwned.com/Passwords). Only the first 5 characters of the password's SHA-1 hash leave your computer, never the password.
+
+Sends:
+
+- The link holds the key that decrypts the Send. Your server never sees that key, so it cannot read what you send.
+- A Send is deleted from the server on its deletion date, at most 31 days after you create or edit it.
+- Recipients open the link in a browser, so they must be able to reach your server's web vault. If your server is behind Cloudflare Access, recipients see its login page unless your Access policy lets them through.
 
 Website icons come from your server, so your server can see which websites are in your vault. IP addresses and local names such as `nas.local` are never sent. Turn off **Show website icons** in Settings to stop this.
 
@@ -64,7 +71,7 @@ Shortcuts:
 | --- | --- |
 | Ctrl+U, Ctrl+P, Ctrl+T | Copy the username, password or verification code of the open item |
 | Ctrl+F | Search |
-| Ctrl+N | New item |
+| Ctrl+N | New item, or new Send when Send is open |
 | Ctrl+G | Generator for passwords, passphrases and usernames |
 | F5 | Sync |
 | Ctrl+L | Lock |
@@ -108,7 +115,7 @@ The uninstaller asks whether to delete this data. To delete it yourself, run `va
 ## Not supported yet
 
 - Duo, security keys (FIDO2/WebAuthn), SSO and passwordless login requests
-- Sends, and creating items inside organizations
+- Creating items inside organizations
 - Items in Bitwarden's newer "blob" format (accounts on V2 encryption)
 
 ## Build from source

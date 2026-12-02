@@ -13,6 +13,7 @@ mod live_sync;
 mod login;
 mod platform;
 mod quick_unlock;
+mod send_form;
 mod settings;
 mod state;
 mod theme;

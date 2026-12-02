@@ -261,7 +261,7 @@ fn decode(mut body: &[u8], own_device: &str) -> Option<HubEvent> {
     match field(update, "Type")?.as_u64()? {
         0 | 1 => Some(id.map_or(HubEvent::SyncNeeded, HubEvent::CipherChanged)),
         2 | 9 => Some(id.map_or(HubEvent::SyncNeeded, HubEvent::CipherDeleted)),
-        3..=8 | 10 | 11 => Some(HubEvent::SyncNeeded),
+        3..=8 | 10..=14 => Some(HubEvent::SyncNeeded),
         _ => None,
     }
 }
@@ -317,6 +317,7 @@ mod tests {
                 HubEvent::CipherChanged("c1".into()),
                 HubEvent::CipherChanged("c2".into()),
                 HubEvent::CipherDeleted("c3".into()),
+                HubEvent::SyncNeeded,
                 HubEvent::SyncNeeded,
                 HubEvent::SyncNeeded,
             ]

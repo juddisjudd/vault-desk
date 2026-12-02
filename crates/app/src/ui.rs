@@ -81,6 +81,20 @@ pub fn format_date(iso: &str) -> String {
         .unwrap_or_default()
 }
 
+pub fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return if bytes == 1 { "1 byte".into() } else { format!("{bytes} bytes") };
+    }
+    let units = ["KB", "MB", "GB"];
+    let mut size = bytes as f64 / 1024.;
+    let mut unit = 0;
+    while size >= 1024. && unit < units.len() - 1 {
+        size /= 1024.;
+        unit += 1;
+    }
+    if size < 10. { format!("{size:.1} {}", units[unit]) } else { format!("{size:.0} {}", units[unit]) }
+}
+
 pub fn copy_value(label: &str, value: &str, sensitive: bool, window: &mut Window, cx: &mut App) {
     if value.is_empty() {
         return;

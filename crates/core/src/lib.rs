@@ -7,6 +7,7 @@ pub mod icons;
 mod json;
 pub mod notifications;
 pub mod quick_unlock;
+pub mod sends;
 pub mod session;
 pub mod store;
 pub mod totp;

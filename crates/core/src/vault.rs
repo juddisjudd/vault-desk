@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::crypto::{SymmetricKey, decrypt_org_key, decrypt_private_key};
 use crate::error::{Error, Result};
 use crate::json::str_field;
+use crate::sends::SendItem;
 
 const PASSWORD_HISTORY_LIMIT: usize = 5;
 
@@ -378,11 +379,13 @@ pub struct Vault {
     pub organizations: Vec<Organization>,
     pub collections: Vec<Collection>,
     pub items: Vec<VaultItem>,
+    pub sends: Vec<SendItem>,
     pub supports_archive: bool,
     raw_profile: Value,
     raw_folders: HashMap<String, Value>,
     raw_collections: Vec<Value>,
     raw_ciphers: HashMap<String, Value>,
+    raw_sends: HashMap<String, Value>,
 }
 
 impl std::fmt::Debug for Vault {
@@ -435,11 +438,13 @@ impl Vault {
             organizations,
             collections: Vec::new(),
             items: Vec::new(),
+            sends: Vec::new(),
             supports_archive: false,
             raw_profile: profile.clone(),
             raw_folders: HashMap::new(),
             raw_collections: sync.get("collections").and_then(Value::as_array).cloned().unwrap_or_default(),
             raw_ciphers: HashMap::new(),
+            raw_sends: HashMap::new(),
         };
 
         for folder in sync.get("folders").and_then(Value::as_array).into_iter().flatten() {
@@ -462,6 +467,9 @@ impl Vault {
                 vault.items.push(item);
                 vault.raw_ciphers.insert(id, cipher.clone());
             }
+        }
+        for raw in sync.get("sends").and_then(Value::as_array).into_iter().flatten() {
+            vault.upsert_raw_send(raw.clone());
         }
         sort_by_name(&mut vault.items, |i| &i.name);
         Ok(vault)
@@ -695,7 +703,35 @@ impl Vault {
             "folders": self.raw_folders.values().collect::<Vec<_>>(),
             "collections": self.raw_collections,
             "ciphers": self.raw_ciphers.values().collect::<Vec<_>>(),
+            "sends": self.raw_sends.values().collect::<Vec<_>>(),
         })
+    }
+
+    pub fn send(&self, id: &str) -> Option<&SendItem> {
+        self.sends.iter().find(|s| s.id == id)
+    }
+
+    pub fn upsert_raw_send(&mut self, raw: Value) -> Option<String> {
+        let send = match SendItem::decrypt(&raw, &self.user_key) {
+            Ok(send) => send,
+            Err(e) => {
+                log::warn!("skipping a Send: {e}");
+                return None;
+            }
+        };
+        let id = send.id.clone();
+        self.raw_sends.insert(id.clone(), raw);
+        match self.sends.iter_mut().find(|s| s.id == id) {
+            Some(existing) => *existing = send,
+            None => self.sends.push(send),
+        }
+        sort_by_name(&mut self.sends, |s| &s.name);
+        Some(id)
+    }
+
+    pub fn remove_send(&mut self, id: &str) {
+        self.raw_sends.remove(id);
+        self.sends.retain(|s| s.id != id);
     }
 
     pub fn remove_folder(&mut self, id: &str) {

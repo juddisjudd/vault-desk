@@ -1,12 +1,53 @@
 use serde_json::{Value, json};
 use vault_desk_core::api::{ApiClient, DeviceInfo};
 use vault_desk_core::crypto::{KdfParams, SymmetricKey, derive_master_key};
+use vault_desk_core::sends::{SendDraft, SendKind};
 use vault_desk_core::session::Session;
 use vault_desk_core::store::AccountState;
 use vault_desk_core::vault::Vault;
 
 pub const EMAIL: &str = "demo@vaultdesk.app";
 pub const PASSWORD: &str = "demo";
+
+fn demo_sends(key: &SymmetricKey) -> Vec<Value> {
+    let now = jiff::Timestamp::now();
+    let days = |n: i64| now + jiff::SignedDuration::from_hours(24 * n);
+    let mut wifi = SendDraft::new(SendKind::Text);
+    wifi.name = "Guest Wi-Fi".into();
+    wifi.text = "Network: Pine-Guest
+Password: maple-otter-42"
+        .into();
+    wifi.hidden = true;
+    wifi.max_access_count = Some(5);
+    wifi.deletion_date = days(3);
+    let mut lease = SendDraft::new(SendKind::File);
+    lease.name = "Signed lease".into();
+    lease.file_name = "lease-2027.pdf".into();
+    lease.password = Some("demo".into());
+    lease.notes = "Sent to the landlord.".into();
+    lease.deletion_date = days(14);
+    lease.expiration_date = Some(days(7));
+    let mut code = SendDraft::new(SendKind::Text);
+    code.name = "Door code for the sitter".into();
+    code.text = "4719#".into();
+    code.max_access_count = Some(1);
+    code.deletion_date = days(2);
+    [("s-wifi", wifi, 2, None), ("s-lease", lease, 0, Some(&b"%PDF-1.7 demo"[..])), ("s-code", code, 1, None)]
+        .into_iter()
+        .map(|(id, draft, opens, file)| {
+            let mut raw = draft.encrypt(key, None, file).expect("demo send").body;
+            raw["id"] = json!(id);
+            raw["accessId"] = json!(format!("{id}-access"));
+            raw["accessCount"] = json!(opens);
+            raw["revisionDate"] = json!("2026-11-30T09:40:00Z");
+            if raw["file"].is_object() {
+                raw["file"]["id"] = json!("file-1");
+                raw["file"]["size"] = json!("248913");
+            }
+            raw
+        })
+        .collect()
+}
 
 pub fn session() -> Session {
     let key = SymmetricKey::generate();
@@ -120,11 +161,13 @@ pub fn session() -> Session {
         cipher.as_object_mut().unwrap().entry("archivedDate").or_insert(Value::Null);
     }
 
+    let sends = demo_sends(&key);
     let sync = json!({
         "profile": { "id": "demo-user", "email": EMAIL, "name": "Demo", "organizations": [] },
         "folders": [ { "id": "f-work", "name": e("Work") }, { "id": "f-home", "name": e("Homelab") }, { "id": "f-finance", "name": e("Finance") } ],
         "collections": [],
         "ciphers": ciphers,
+        "sends": sends,
     });
     let vault = Vault::from_sync(key.clone(), &sync).expect("demo vault");
 
