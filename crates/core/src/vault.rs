@@ -567,6 +567,10 @@ impl Vault {
         self.organizations.iter().find(|o| o.id == id)
     }
 
+    pub fn password_hint(&self) -> Option<String> {
+        str_field(&self.raw_profile, "masterPasswordHint").filter(|h| !h.trim().is_empty())
+    }
+
     pub fn has_org_key(&self, id: &str) -> bool {
         self.org_keys.contains_key(id)
     }

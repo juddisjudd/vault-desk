@@ -604,6 +604,14 @@ impl ApiClient {
         self.bulk("PUT", if archived { "/api/ciphers/archive" } else { "/api/ciphers/unarchive" }, ids, None)
     }
 
+    pub fn change_password(&self, body: &Value) -> Result<()> {
+        self.authed("POST", "/api/accounts/password", Some(body)).map(|_| ())
+    }
+
+    pub fn devices(&self) -> Result<Value> {
+        self.authed("GET", "/api/devices", None)
+    }
+
     pub fn org_export(&self, org_id: &str) -> Result<Value> {
         self.authed("GET", &format!("/api/organizations/{org_id}/export"), None)
     }

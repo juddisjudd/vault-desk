@@ -326,6 +326,28 @@ pub fn verify_master_password(account: &AccountState, password: &str) -> bool {
         .is_ok()
 }
 
+pub fn change_master_password(
+    api: &ApiClient,
+    account: &AccountState,
+    user_key: &SymmetricKey,
+    current: &str,
+    new: &str,
+    hint: &str,
+) -> Result<String> {
+    let old = derive_master_key(current, &account.email, &account.kdf)?;
+    old.decrypt_user_key(&account.protected_user_key).map_err(|_| Error::WrongPassword)?;
+    let next = derive_master_key(new, &account.email, &account.kdf)?;
+    let protected = next.stretch().encrypt_bytes(&user_key.to_bytes())?;
+    let hint = hint.trim();
+    api.change_password(&serde_json::json!({
+        "masterPasswordHash": old.password_hash(current),
+        "newMasterPasswordHash": next.password_hash(new),
+        "masterPasswordHint": (!hint.is_empty()).then_some(hint),
+        "key": protected,
+    }))?;
+    Ok(protected)
+}
+
 pub fn fetch_vault(api: &ApiClient, user_key: SymmetricKey) -> Result<Vault> {
     let sync = api.sync()?;
     Vault::from_sync(user_key, &sync)

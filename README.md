@@ -33,6 +33,7 @@ VaultDesk updates itself. When a new version is out, a dot appears on the settin
 - Works with organizations: creates items in an organization's collections, moves personal items into an organization, and changes which collections an item is in.
 - Selects several items with Ctrl+click or Shift+click, then moves, archives, trashes, restores or deletes them together.
 - Follows your organization's policies. See [Organization policies](#organization-policies).
+- Changes your master password, and lists the devices logged in to your account (**Settings → Account** and **Settings → Devices**).
 - Shows live verification codes (TOTP) and keeps password history.
 - Attaches files to items. Files are encrypted on your computer before they upload, up to 500 MB each.
 - Shares text or a file through a Send: a link that stops working on a date you choose, after a number of opens, or when you turn it off. A Send can also need a password.
@@ -113,6 +114,12 @@ Both are in **Settings → Import & export**.
 
 Export asks for your master password. **My vault** exports your personal items. Owners, admins and members whose role allows it can also export all items of an organization, with their collections. Import shows what it found before it uploads anything, then sends it all in one request.
 
+## Change your master password
+
+Open **Settings → Account** and click **Change…**. Your vault items stay the same: only the key that protects them changes. The server logs out all your devices. VaultDesk logs in again by itself with the new password. If the server asks for two-step login, you see the login screen instead.
+
+The hint you enter replaces your current hint. Vaultwarden does not tell VaultDesk your current hint, so the field starts empty there.
+
 ## Organization policies
 
 VaultDesk applies these policies the way the official apps do:
@@ -126,6 +133,7 @@ VaultDesk applies these policies the way the official apps do:
 | Remove personal vault export | Turns off exporting **My vault** |
 | Remove unlock with PIN | Turns off PIN unlock and removes a PIN you set |
 | Restricted item types | Turns off creating cards |
+| Master password requirements | Checks a new master password when you change it |
 
 As in Bitwarden, owners and admins are exempt from some policies. Vaultwarden does not offer the maximum vault timeout or personal vault export policies.
 

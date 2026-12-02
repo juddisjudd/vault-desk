@@ -36,6 +36,7 @@ use crate::ui::{
     time_ago,
 };
 
+mod account;
 mod bulk;
 mod sends;
 
@@ -1222,6 +1223,8 @@ impl VaultView {
         let page = cx.new(|cx| SettingsPage::new(email, server, last, api, window, cx));
         let sources = self.export_sources();
         page.update(cx, |p, cx| p.set_export_sources(sources, cx));
+        let hint = self.session.vault.password_hint();
+        page.update(cx, |p, cx| p.set_password_hint(hint, window, cx));
         self._subscriptions.push(cx.subscribe_in(
             &page,
             window,
@@ -1247,6 +1250,10 @@ impl VaultView {
                     window,
                     cx,
                 ),
+                SettingsEvent::ChangePassword { current, new, hint } => {
+                    this.change_master_password(page.clone(), current.clone(), new.clone(), hint.clone(), window, cx)
+                }
+                SettingsEvent::LoadDevices => this.load_devices(page.clone(), window, cx),
                 SettingsEvent::ImportPick => this.import_pick(page.clone(), window, cx),
                 SettingsEvent::ImportPassword(password) => {
                     let content = this.pending_import.as_ref().map(|p| p.content.clone()).unwrap_or_default();

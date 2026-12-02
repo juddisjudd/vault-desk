@@ -4,6 +4,7 @@ use crate::generator::{PassphraseOptions, PasswordKind, PasswordOptions};
 use crate::json::str_field;
 use crate::vault::{OrgRole, Organization};
 
+const MASTER_PASSWORD: u64 = 1;
 const PASSWORD_GENERATOR: u64 = 2;
 const PERSONAL_OWNERSHIP: u64 = 5;
 const DISABLE_SEND: u64 = 6;
@@ -76,6 +77,64 @@ impl GeneratorPolicy {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MasterPasswordPolicy {
+    pub min_complexity: u8,
+    pub min_length: usize,
+    pub require_upper: bool,
+    pub require_lower: bool,
+    pub require_numbers: bool,
+    pub require_special: bool,
+}
+
+const SPECIAL: &str = "!@#$%^&*";
+
+impl MasterPasswordPolicy {
+    fn merge(&mut self, data: &Value) {
+        let number = |key: &str| data.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let flag = |key: &str| data.get(key).and_then(Value::as_bool).unwrap_or(false);
+        self.min_complexity = self.min_complexity.max(number("minComplexity").min(4) as u8);
+        self.min_length = self.min_length.max(number("minLength").min(1024) as usize);
+        self.require_upper |= flag("requireUpper");
+        self.require_lower |= flag("requireLower");
+        self.require_numbers |= flag("requireNumbers");
+        self.require_special |= flag("requireSpecial");
+    }
+
+    pub fn requirements(&self) -> Vec<String> {
+        self.check(None, 0)
+    }
+
+    pub fn unmet(&self, password: &str, strength: u8) -> Vec<String> {
+        self.check(Some(password), strength)
+    }
+
+    fn check(&self, password: Option<&str>, strength: u8) -> Vec<String> {
+        let fails = |ok: &dyn Fn(&str) -> bool| password.is_none_or(|p| !ok(p));
+        let mut out = Vec::new();
+        if self.min_length > 0 && fails(&|p| p.chars().count() >= self.min_length) {
+            out.push(format!("at least {} characters", self.min_length));
+        }
+        if self.require_upper && fails(&|p| p.chars().any(char::is_uppercase)) {
+            out.push("an uppercase letter".into());
+        }
+        if self.require_lower && fails(&|p| p.chars().any(char::is_lowercase)) {
+            out.push("a lowercase letter".into());
+        }
+        if self.require_numbers && fails(&|p| p.chars().any(|c| c.is_ascii_digit())) {
+            out.push("a number".into());
+        }
+        if self.require_special && fails(&|p| p.chars().any(|c| SPECIAL.contains(c))) {
+            out.push(format!("one of {SPECIAL}"));
+        }
+        if self.min_complexity > 0 && (password.is_none() || strength < self.min_complexity) {
+            let label = ["very weak", "weak", "fair", "good", "strong"][usize::from(self.min_complexity)];
+            out.push(format!("a strength of {label} or better"));
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policies {
     pub personal_ownership: bool,
     pub disable_send: bool,
@@ -85,6 +144,7 @@ pub struct Policies {
     pub max_vault_timeout: Option<u32>,
     pub restrict_cards: bool,
     pub generator: Option<GeneratorPolicy>,
+    pub master_password: Option<MasterPasswordPolicy>,
 }
 
 fn data_of(policy: &Value) -> Value {
@@ -121,6 +181,7 @@ impl Policies {
             let data = data_of(policy);
             let flag = |key: &str| data.get(key).and_then(Value::as_bool).unwrap_or(false);
             match kind {
+                MASTER_PASSWORD => out.master_password.get_or_insert_with(MasterPasswordPolicy::default).merge(&data),
                 PASSWORD_GENERATOR => out.generator.get_or_insert_with(GeneratorPolicy::default).merge(&data),
                 PERSONAL_OWNERSHIP => out.personal_ownership = true,
                 DISABLE_SEND => out.disable_send = true,
@@ -213,5 +274,25 @@ mod tests {
         assert_eq!(p.lock_minutes(15), 15);
         assert_eq!(p.lock_minutes(60), 30);
         assert_eq!(p.lock_minutes(0), 30);
+    }
+
+    #[test]
+    fn master_password_policy_merges_and_checks() {
+        let policies = vec![
+            json!({ "organizationId": "o1", "type": 1, "enabled": true,
+                    "data": { "minLength": 14, "requireUpper": true, "minComplexity": 3 } }),
+            json!({ "organizationId": "o2", "type": 1, "enabled": true, "data": { "minLength": 12, "requireNumbers": true } }),
+        ];
+        let p = Policies::from_sync(&policies, &[org("o1", OrgRole::User), org("o2", OrgRole::User)]);
+        let mp = p.master_password.unwrap();
+        assert_eq!((mp.min_length, mp.min_complexity, mp.require_upper, mp.require_numbers), (14, 3, true, true));
+        assert_eq!(
+            mp.requirements(),
+            ["at least 14 characters", "an uppercase letter", "a number", "a strength of good or better"]
+        );
+        assert_eq!(mp.unmet("short", 4), ["at least 14 characters", "an uppercase letter", "a number"]);
+        assert!(mp.unmet("Correct horse 42 battery", 3).is_empty());
+        assert_eq!(mp.unmet("Correct horse 42 battery", 2), ["a strength of good or better"]);
+        assert!(Policies::from_sync(&policies[..1], &[org("o1", OrgRole::Admin)]).master_password.is_none());
     }
 }

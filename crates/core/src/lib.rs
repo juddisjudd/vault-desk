@@ -1,6 +1,7 @@
 pub mod api;
 pub mod auth_request;
 pub mod crypto;
+pub mod devices;
 pub mod error;
 pub mod generator;
 pub mod health;

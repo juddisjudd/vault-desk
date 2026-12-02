@@ -18,6 +18,10 @@ use crate::ui::{Ico, btn, dialog_title, error_text, field, field_icon, icon, tim
 use crate::updater::{self, UpdateStatus, Updater};
 use crate::{quick_unlock, state, theme};
 
+mod account;
+
+pub use account::{DevicesUi, PasswordUi};
+
 gpui_kit::actions!(settings_page, [CloseSettings]);
 
 pub fn init(cx: &mut App) {
@@ -49,6 +53,8 @@ pub enum SettingsEvent {
     DisablePin,
     EnableHello,
     DisableHello,
+    ChangePassword { current: String, new: String, hint: String },
+    LoadDevices,
 }
 
 #[derive(Clone, PartialEq)]
@@ -95,9 +101,13 @@ pub struct SettingsPage {
     pin: Option<bool>,
     hello: bool,
     hello_busy: bool,
+    password: account::PasswordInputs,
+    password_ui: PasswordUi,
+    devices_ui: DevicesUi,
     section: Section,
     _fetch: Task<()>,
     _updater_sub: Subscription,
+    _password_sub: Subscription,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsPage {}
@@ -145,6 +155,7 @@ impl SettingsPage {
         let import_password = masked("File password", window, cx);
         let updater = updater::entity(cx);
         let updater_sub = cx.observe(&updater, |_, _, cx| cx.notify());
+        let (password, password_sub) = account::PasswordInputs::new(window, cx);
         Self {
             email,
             server,
@@ -169,9 +180,13 @@ impl SettingsPage {
             pin: state::store(cx).load_account().ok().flatten().and_then(|a| a.pin).map(|p| p.ask_on_start),
             hello: state::store(cx).hello_unlock().is_some(),
             hello_busy: false,
+            password,
+            password_ui: PasswordUi::Closed,
+            devices_ui: DevicesUi::Idle,
             section: Section::all()[0],
             _fetch: fetch,
             _updater_sub: updater_sub,
+            _password_sub: password_sub,
         }
     }
 
@@ -764,6 +779,7 @@ pub enum Section {
     Transfer,
     Connection,
     Account,
+    Devices,
     About,
 }
 
@@ -779,6 +795,7 @@ impl Section {
             Section::Transfer,
             Section::Connection,
             Section::Account,
+            Section::Devices,
             Section::About,
         ]);
         all
@@ -792,6 +809,7 @@ impl Section {
             Section::Transfer => "Import & export",
             Section::Connection => "Connection",
             Section::Account => "Account",
+            Section::Devices => "Devices",
             Section::About => "About",
         }
     }
@@ -804,6 +822,7 @@ impl Section {
             Section::Transfer => Ico::ArrowUpDown,
             Section::Connection => Ico::Server,
             Section::Account => Ico::User,
+            Section::Devices => Ico::MonitorSmartphone,
             Section::About => Ico::Info,
         }
     }
@@ -968,8 +987,9 @@ impl SettingsPage {
                                 cx.listener(|this, _: &ClickEvent, window, cx| this.confirm_logout(window, cx)),
                             ),
                         );
-                vec![row(self.email.clone(), Some(synced), actions, cx)]
+                vec![row(self.email.clone(), Some(synced), actions, cx), self.render_password(cx)]
             }
+            Section::Devices => self.render_devices(cx),
             Section::About => self.render_about(cx),
         }
     }
@@ -1058,6 +1078,9 @@ impl SettingsPage {
                     .child(section.label())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.section = section;
+                        if section == Section::Devices {
+                            this.load_devices(cx);
+                        }
                         cx.notify();
                     }))
             })))
