@@ -6,9 +6,13 @@ mod clipboard;
 #[cfg(debug_assertions)]
 mod demo;
 mod generator;
+mod hello;
+mod icons;
 mod item_form;
+mod live_sync;
 mod login;
 mod platform;
+mod quick_unlock;
 mod settings;
 mod state;
 mod theme;
@@ -24,6 +28,7 @@ use vault_desk_core::store::Store;
 fn purge_local_data() -> vault_desk_core::Result<()> {
     let store = Store::open_default()?;
     let _ = store.clear_account();
+    hello::delete(store.service());
     let _ = store.save_headers(&[]);
     let settings = store.load_settings();
     if !settings.email.is_empty() {
@@ -65,6 +70,7 @@ fn main() {
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         state::init(store, cx);
+        quick_unlock::init(cx);
         app::init(cx);
         updater::init(cx);
 

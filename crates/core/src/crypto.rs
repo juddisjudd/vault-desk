@@ -88,6 +88,10 @@ fn derive_with_salt(password: &str, email: &str, kdf: &KdfParams) -> Result<Mast
     Ok(MasterKey(out))
 }
 
+pub fn stretch_secret(secret: [u8; 32]) -> SymmetricKey {
+    MasterKey(secret).stretch()
+}
+
 impl MasterKey {
     pub fn password_hash(&self, password: &str) -> String {
         let mut out = [0u8; 32];
@@ -153,7 +157,7 @@ impl SymmetricKey {
         v
     }
 
-    pub fn encrypt_bytes(&self, plaintext: &[u8]) -> Result<String> {
+    fn encrypt_parts(&self, plaintext: &[u8]) -> Result<([u8; 16], Vec<u8>, Vec<u8>)> {
         let mac_key = self.mac.ok_or_else(|| Error::Crypto("cannot encrypt with a key that has no MAC key".into()))?;
         let mut iv = [0u8; 16];
         rand::rng().fill_bytes(&mut iv);
@@ -161,8 +165,35 @@ impl SymmetricKey {
         let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&mac_key).expect("HMAC accepts any key length");
         mac.update(&iv);
         mac.update(&ct);
-        let tag = mac.finalize().into_bytes();
+        Ok((iv, ct, mac.finalize().into_bytes().to_vec()))
+    }
+
+    pub fn encrypt_bytes(&self, plaintext: &[u8]) -> Result<String> {
+        let (iv, ct, tag) = self.encrypt_parts(plaintext)?;
         Ok(format!("2.{}|{}|{}", B64.encode(iv), B64.encode(ct), B64.encode(tag)))
+    }
+
+    pub fn encrypt_file(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let (iv, ct, tag) = self.encrypt_parts(plaintext)?;
+        let mut out = Vec::with_capacity(1 + iv.len() + tag.len() + ct.len());
+        out.push(2);
+        out.extend_from_slice(&iv);
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    pub fn decrypt_file(&self, data: &[u8]) -> Result<Vec<u8>> {
+        let bad = || Error::Crypto("the file is not a valid encrypted attachment".into());
+        let (&kind, rest) = data.split_first().ok_or_else(bad)?;
+        let enc = match kind {
+            0 if rest.len() > 16 => EncString { kind, iv: rest[..16].to_vec(), data: rest[16..].to_vec(), mac: None },
+            2 if rest.len() > 48 => {
+                EncString { kind, iv: rest[..16].to_vec(), mac: Some(rest[16..48].to_vec()), data: rest[48..].to_vec() }
+            }
+            _ => return Err(bad()),
+        };
+        enc.decrypt_bytes(self)
     }
 
     pub fn encrypt_str(&self, plaintext: &str) -> Result<String> {
@@ -273,6 +304,22 @@ mod tests {
         let mut parts: Vec<String> = enc.split('|').map(String::from).collect();
         parts[2] = B64.encode([0u8; 32]);
         assert!(matches!(key.decrypt_str(&parts.join("|")), Err(Error::MacMismatch)));
+    }
+
+    #[test]
+    fn file_roundtrip_and_layout() {
+        let key = SymmetricKey::generate();
+        let plain: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let enc = key.encrypt_file(&plain).unwrap();
+        assert_eq!(enc[0], 2);
+        assert_eq!(enc.len(), 1 + 16 + 32 + 1008);
+        assert_eq!(key.decrypt_file(&enc).unwrap(), plain);
+
+        let mut tampered = enc.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(matches!(key.decrypt_file(&tampered), Err(Error::MacMismatch)));
+        assert!(key.decrypt_file(&enc[..40]).is_err());
+        assert!(SymmetricKey::generate().decrypt_file(&enc).is_err());
     }
 
     fn pbkdf2(iterations: u32) -> KdfParams {

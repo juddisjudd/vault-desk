@@ -30,9 +30,12 @@ VaultDesk updates itself. When a new version is out, a dot appears on the settin
 
 - Logs in with your master password (PBKDF2 or Argon2id). Two-step login works with an authenticator app, an email code or a YubiKey.
 - Shows, searches, creates, clones, edits and deletes logins, cards, identities, secure notes and SSH keys, with folders, collections, favorites, archive and trash.
-- Shows live verification codes (TOTP), generates passwords and keeps password history.
+- Shows live verification codes (TOTP) and keeps password history.
+- Attaches files to items. Files are encrypted on your computer before they upload, up to 500 MB each.
+- Generates passwords, passphrases and usernames. Usernames can be a random word, a plus-addressed email or an address at your catch-all domain.
 - Rates password strength as you type, and checks a password against known data breaches when you ask.
 - Imports and exports Bitwarden JSON and CSV files.
+- Updates within seconds when an item changes on another device, through your server's notification service.
 - Works offline from an encrypted copy on your computer.
 
 Your vault is encrypted and decrypted on your computer, with the same protocol as the official Bitwarden apps.
@@ -40,6 +43,14 @@ Your vault is encrypted and decrypted on your computer, with the same protocol a
 Archive needs a server that supports it. Vaultwarden 1.37.5 does. On servers without it, the Archive view stays hidden.
 
 The breach check uses [Have I Been Pwned](https://haveibeenpwned.com/Passwords). Only the first 5 characters of the password's SHA-1 hash leave your computer, never the password.
+
+Website icons come from your server, so your server can see which websites are in your vault. IP addresses and local names such as `nas.local` are never sent. Turn off **Show website icons** in Settings to stop this.
+
+Quick unlock:
+
+- Turn on **Unlock with PIN** in Settings to unlock with a PIN instead of your master password. By default VaultDesk still asks for your master password when it starts. After 5 wrong PINs, it asks for your master password.
+- A PIN is easier to guess than a master password. If you turn off "Ask for master password when VaultDesk starts", anyone who can sign in to your Windows account only needs the PIN.
+- Turn on **Unlock with Windows Hello** to unlock with your face, fingerprint or Windows Hello PIN. Your vault key is sealed with a key that only Windows Hello can use, kept in your PC's security chip when it has one.
 
 Security defaults:
 
@@ -54,7 +65,7 @@ Shortcuts:
 | Ctrl+U, Ctrl+P, Ctrl+T | Copy the username, password or verification code of the open item |
 | Ctrl+F | Search |
 | Ctrl+N | New item |
-| Ctrl+G | Password generator |
+| Ctrl+G | Generator for passwords, passphrases and usernames |
 | F5 | Sync |
 | Ctrl+L | Lock |
 
@@ -88,6 +99,8 @@ Export asks for your master password. It includes your personal items, not organ
 | --- | --- | --- |
 | Settings, account info, offline vault copy | `%APPDATA%\VaultDesk` | Vault fields stay encrypted with your vault key |
 | Sign-in token, Cloudflare token, "remember this device" token | Windows Credential Manager, under `VaultDesk` | Windows credential store |
+| PIN and Windows Hello unlock keys | Windows Credential Manager, under `VaultDesk` | Encrypted with your PIN or a Windows Hello key. Deleted when you log out |
+| Website icons | `%APPDATA%\VaultDesk\icons` | Not encrypted. Deleted when you log out |
 | Decrypted vault | Memory, only while unlocked | Keys are wiped when the vault locks |
 
 The uninstaller asks whether to delete this data. To delete it yourself, run `vault-desk.exe --purge-data`.
@@ -95,7 +108,7 @@ The uninstaller asks whether to delete this data. To delete it yourself, run `va
 ## Not supported yet
 
 - Duo, security keys (FIDO2/WebAuthn), SSO and passwordless login requests
-- Editing attachments, Sends, and creating items inside organizations
+- Sends, and creating items inside organizations
 - Items in Bitwarden's newer "blob" format (accounts on V2 encryption)
 
 ## Build from source
@@ -142,5 +155,7 @@ The release job stops if the tag and `Cargo.toml` disagree, or if the two keys d
 ## License
 
 GPL-3.0. See [LICENSE](LICENSE).
+
+Passphrases use the [EFF Large Wordlist](https://www.eff.org/dice) by the Electronic Frontier Foundation, licensed [CC BY 3.0 US](https://creativecommons.org/licenses/by/3.0/us/) (`crates/core/data/eff_large_wordlist.txt`).
 
 The Vaultwarden name and logo (`assets/vaultwarden/`) belong to the Vaultwarden project. VaultDesk is an independent app. It is not affiliated with or endorsed by Vaultwarden or Bitwarden.

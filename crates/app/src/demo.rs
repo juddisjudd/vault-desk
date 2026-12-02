@@ -110,6 +110,12 @@ pub fn session() -> Session {
         login("c15", "Old ISP portal", "jpine", "Isp-2019!", "https://my.oldisp.example", None, false, None);
     retired["archivedDate"] = json!("2026-10-12T10:00:00Z");
     ciphers.push(retired);
+    let attachment_key = SymmetricKey::generate();
+    ciphers[0]["attachments"] = json!([
+        { "id": "a01", "fileName": e("github-recovery-codes.txt"), "size": "182", "object": "attachment",
+          "key": key.encrypt_bytes(&attachment_key.to_bytes()).unwrap() },
+        { "id": "a02", "fileName": e("ssh-deploy-key.pub"), "size": "96", "key": null, "object": "attachment" }
+    ]);
     for cipher in &mut ciphers {
         cipher.as_object_mut().unwrap().entry("archivedDate").or_insert(Value::Null);
     }
@@ -131,6 +137,7 @@ pub fn session() -> Session {
         kdf,
         protected_user_key,
         last_sync: Some(jiff::Timestamp::now().to_string()),
+        pin: None,
     };
     let api = ApiClient::new(&account.server_url, Vec::new(), DeviceInfo::for_this_platform("demo".into()))
         .expect("demo api");

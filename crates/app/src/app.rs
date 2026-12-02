@@ -185,6 +185,7 @@ impl AppView {
     }
 
     pub fn show_vault(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        crate::quick_unlock::arm(&session, cx);
         let app = cx.entity().downgrade();
         self.last_activity = Instant::now();
         self.screen = Screen::Vault(cx.new(|cx| VaultView::new(app, session, window, cx)));
@@ -220,6 +221,7 @@ impl AppView {
         if let Err(e) = vault_desk_core::session::logout(&state::store(cx)) {
             log::error!("logout cleanup failed: {e}");
         }
+        crate::quick_unlock::forget(cx);
         self.show_login(None, window, cx);
     }
 

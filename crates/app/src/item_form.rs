@@ -5,10 +5,11 @@ use gpui_kit::component::select::{SearchableVec, Select, SelectItem, SelectState
 use gpui_kit::component::{ActiveTheme, Disableable, IndexPath, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use vault_desk_core::generator::generate_password;
+use vault_desk_core::generator::{PasswordKind, generate_username};
 use vault_desk_core::health::{self, Strength};
 use vault_desk_core::vault::{CustomField, CustomFieldKind, FieldSpec, Folder, ItemDraft, ItemKind, UriEntry};
 
+use crate::generator::generate_secret;
 use crate::state;
 use crate::ui::{Ico, btn, error_text, field, field_icon, icon, strength_meter};
 
@@ -78,6 +79,7 @@ pub struct ItemForm {
     favorite: bool,
     reprompt: bool,
     strength: Option<Strength>,
+    account_email: String,
     error: Option<SharedString>,
     saving: bool,
     _subscriptions: Vec<Subscription>,
@@ -86,7 +88,13 @@ pub struct ItemForm {
 impl EventEmitter<FormEvent> for ItemForm {}
 
 impl ItemForm {
-    pub fn new(draft: ItemDraft, folders: &[Folder], window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        draft: ItemDraft,
+        folders: &[Folder],
+        account_email: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let is_new = draft.id.is_none();
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name").default_value(draft.name.clone()));
         let notes = cx.new(|cx| {
@@ -118,6 +126,7 @@ impl ItemForm {
             favorite: draft.favorite,
             reprompt: draft.reprompt,
             strength: None,
+            account_email,
             error: None,
             saving: false,
             base: draft.clone(),
@@ -279,16 +288,25 @@ impl ItemForm {
     }
 
     fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let password = generate_password(&state::settings(cx).generator);
-        for (spec, input) in &self.fields {
-            if spec.key == "password"
-                && let FieldInput::Line(s) = input
-            {
-                s.update(cx, |s, cx| {
-                    s.set_value(password.clone(), window, cx);
-                    s.set_masked(false, window, cx);
-                });
-            }
+        let password = generate_secret(state::settings(cx));
+        if let Some(input) = self.line_input("password") {
+            input.update(cx, |s, cx| {
+                s.set_value(password, window, cx);
+                s.set_masked(false, window, cx);
+            });
+        }
+        self.update_strength(cx);
+    }
+
+    fn generate_username(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(username) = generate_username(&state::settings(cx).username_generator, &self.account_email) else {
+            self.error = Some("Add an email address or domain in the generator's Username tab first.".into());
+            cx.notify();
+            return;
+        };
+        self.error = None;
+        if let Some(input) = self.line_input("username") {
+            input.update(cx, |s, cx| s.set_value(username, window, cx));
         }
         self.update_strength(cx);
     }
@@ -330,13 +348,29 @@ impl ItemForm {
                     el = el.mask_toggle();
                 }
                 if spec.key == "password" {
+                    let tooltip = match state::settings(cx).password_kind {
+                        PasswordKind::Password => "Generate a password",
+                        PasswordKind::Passphrase => "Generate a passphrase",
+                    };
                     el = el.suffix(
                         btn("generate")
                             .ghost()
                             .xsmall()
                             .icon(icon(Ico::Dices))
-                            .tooltip("Generate a password")
+                            .tooltip(tooltip)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.generate(window, cx))),
+                    );
+                }
+                if spec.key == "username" && self.base.kind == ItemKind::Login {
+                    el = el.suffix(
+                        btn("generate-username")
+                            .ghost()
+                            .xsmall()
+                            .icon(icon(Ico::Dices))
+                            .tooltip("Generate a username")
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| this.generate_username(window, cx)),
+                            ),
                     );
                 }
                 el.into_any_element()

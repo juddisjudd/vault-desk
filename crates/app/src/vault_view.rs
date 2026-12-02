@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::component::button::{ButtonVariant, ButtonVariants};
@@ -12,14 +13,20 @@ use gpui_kit::*;
 use serde_json::Value;
 use vault_desk_core::Error;
 use vault_desk_core::health;
+use vault_desk_core::icons;
+use vault_desk_core::notifications::HubEvent;
+use vault_desk_core::quick_unlock::{self, HelloUnlock};
 use vault_desk_core::session::{self, Session};
 use vault_desk_core::totp;
 use vault_desk_core::transfer::{self, ExportFormat, ImportBundle, Parsed};
-use vault_desk_core::vault::{CustomFieldKind, ItemDraft, ItemKind, VaultItem};
+use vault_desk_core::vault::{AttachmentUpload, CustomFieldKind, ItemDraft, ItemKind, VaultItem};
 
 use crate::app::{AppView, CopyPassword, CopyTotp, CopyUsername, FocusSearch, NewItem, OpenGenerator, SyncNow};
 use crate::generator::GeneratorPanel;
+use crate::hello::HelloError;
+use crate::icons::IconLoader;
 use crate::item_form::{FormEvent, ItemForm, kind_icon};
+use crate::live_sync::LiveSync;
 use crate::settings::{ExportUi, ImportUi, SettingsEvent, SettingsPage};
 use crate::state;
 use crate::ui::{
@@ -30,6 +37,8 @@ const SIDEBAR_W: f32 = 236.;
 const LIST_W: f32 = 320.;
 const ROW_H: f32 = 54.;
 const AUTO_SYNC: Duration = Duration::from_secs(10 * 60);
+const SYNC_DEBOUNCE: Duration = Duration::from_secs(2);
+const MAX_ATTACHMENT: u64 = 500 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Filter {
@@ -103,6 +112,7 @@ enum Guarded {
     Edit,
     Clone,
     CheckLeaks,
+    Download(String),
 }
 
 pub struct VaultView {
@@ -120,10 +130,15 @@ pub struct VaultView {
     pending_import: Option<PendingImport>,
     leak_check: Option<String>,
     leak_result: Option<LeakResult>,
+    file_jobs: HashSet<String>,
     syncing: bool,
+    sync_queued: bool,
+    pending_sync: Option<Task<()>>,
     sync_error: Option<SharedString>,
     list_scroll: UniformListScrollHandle,
+    icons: Entity<IconLoader>,
     focus: FocusHandle,
+    _live: Option<LiveSync>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -143,6 +158,40 @@ fn group_code(code: &str) -> String {
         format!("{} {}", &code[..4], &code[4..])
     } else {
         code.to_string()
+    }
+}
+
+fn safe_file_name(name: &str) -> String {
+    let cleaned: String =
+        name.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    let cleaned = cleaned.trim().trim_end_matches('.');
+    if cleaned.is_empty() { "attachment".into() } else { cleaned.into() }
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return if bytes == 1 { "1 byte".into() } else { format!("{bytes} bytes") };
+    }
+    let units = ["KB", "MB", "GB"];
+    let mut size = bytes as f64 / 1024.;
+    let mut unit = 0;
+    while size >= 1024. && unit < units.len() - 1 {
+        size /= 1024.;
+        unit += 1;
+    }
+    if size < 10. { format!("{size:.1} {}", units[unit]) } else { format!("{size:.0} {}", units[unit]) }
+}
+
+fn item_avatar(kind: ItemKind, favicon: Option<PathBuf>, glyph: f32, color: Hsla) -> AnyElement {
+    let fallback = move || icon(kind_icon(kind)).size(px(glyph)).text_color(color).into_any_element();
+    match favicon {
+        Some(path) => img(path)
+            .size(px(glyph + 4.))
+            .rounded(px(3.))
+            .object_fit(ObjectFit::Contain)
+            .with_fallback(fallback)
+            .into_any_element(),
+        None => fallback(),
     }
 }
 
@@ -202,6 +251,19 @@ impl VaultView {
             }
         });
 
+        let mut tasks = vec![ticker];
+        let live = LiveSync::start(session.api.clone()).map(|(live, events)| {
+            tasks.push(cx.spawn(async move |this, cx| {
+                while let Ok(event) = events.recv().await {
+                    if this.update(cx, |this, cx| this.on_hub_event(event, cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
+            live
+        });
+        let icons = cx.new(|cx| IconLoader::new(session.api.clone(), state::store(cx).icon_cache()));
+        let icons_sub = icons.clone();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut view = Self {
@@ -219,12 +281,21 @@ impl VaultView {
             pending_import: None,
             leak_check: None,
             leak_result: None,
+            file_jobs: HashSet::new(),
             syncing: false,
+            sync_queued: false,
+            pending_sync: None,
             sync_error: None,
             list_scroll: UniformListScrollHandle::new(),
+            icons,
             focus,
-            _tasks: vec![ticker],
-            _subscriptions: vec![search_sub, cx.observe(&crate::updater::entity(cx), |_, _, cx| cx.notify())],
+            _live: live,
+            _tasks: tasks,
+            _subscriptions: vec![
+                search_sub,
+                cx.observe(&icons_sub, |_, _, cx| cx.notify()),
+                cx.observe(&crate::updater::entity(cx), |_, _, cx| cx.notify()),
+            ],
         };
         view.refresh_visible(cx);
         // Reserved .invalid hosts (the demo vault) can never answer.
@@ -336,6 +407,9 @@ impl VaultView {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.syncing = false;
+                if std::mem::take(&mut this.sync_queued) {
+                    this.queue_sync(cx);
+                }
                 match result {
                     Ok(vault) => {
                         this.session.vault = vault;
@@ -358,6 +432,60 @@ impl VaultView {
         .detach();
     }
 
+    fn queue_sync(&mut self, cx: &mut Context<Self>) {
+        if self.syncing {
+            self.sync_queued = true;
+            return;
+        }
+        self.pending_sync = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SYNC_DEBOUNCE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.pending_sync = None;
+                this.sync(cx);
+            });
+        }));
+    }
+
+    fn on_hub_event(&mut self, event: HubEvent, cx: &mut Context<Self>) {
+        if self.syncing {
+            self.sync_queued = true;
+        }
+        match event {
+            HubEvent::Connected { reconnect } => {
+                if reconnect || self.sync_error.is_some() {
+                    self.queue_sync(cx);
+                }
+            }
+            HubEvent::SyncNeeded => self.queue_sync(cx),
+            HubEvent::CipherDeleted(id) => {
+                self.session.vault.remove_item(&id);
+                if self.selected.as_deref() == Some(id.as_str()) {
+                    self.select(None, cx);
+                }
+                self.refresh_visible(cx);
+                self.persist(false, cx);
+            }
+            HubEvent::CipherChanged(id) => {
+                let api = self.session.api.clone();
+                let task = cx.background_spawn(async move { api.get_cipher(&id) });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |this, cx| match result {
+                        Ok(raw) => {
+                            this.apply_cipher(raw, cx);
+                            cx.notify();
+                        }
+                        Err(e) => {
+                            log::info!("live sync could not fetch a changed item: {e}");
+                            this.queue_sync(cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
     fn sync_now(&mut self, _: &SyncNow, _window: &mut Window, cx: &mut Context<Self>) {
         if matches!(&self.sync_error, Some(msg) if msg.starts_with("Session expired")) {
             let app = self.app.clone();
@@ -371,7 +499,8 @@ impl VaultView {
 
     fn open_editor(&mut self, draft: ItemDraft, window: &mut Window, cx: &mut Context<Self>) {
         let folders = self.session.vault.folders.clone();
-        let form = cx.new(|cx| ItemForm::new(draft, &folders, window, cx));
+        let email = self.session.account.email.clone();
+        let form = cx.new(|cx| ItemForm::new(draft, &folders, email, window, cx));
         self._subscriptions.push(cx.subscribe_in(
             &form,
             window,
@@ -558,7 +687,7 @@ impl VaultView {
     fn clone_item(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self.session.vault.item(id) else { return };
         let draft = ItemDraft::clone_of(item);
-        let left_out = match (item.passkey_count > 0, item.attachment_count > 0) {
+        let left_out = match (item.passkey_count > 0, !item.attachments.is_empty()) {
             (false, false) => {
                 self.open_editor(draft, window, cx);
                 return;
@@ -710,10 +839,205 @@ impl VaultView {
         });
     }
 
+    fn run_file_job<T: Send + 'static>(
+        &mut self,
+        job: String,
+        task: Task<vault_desk_core::Result<T>>,
+        done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_jobs.insert(job.clone());
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.file_jobs.remove(&job);
+                match result {
+                    Ok(value) => done(this, value, window, cx),
+                    Err(e) => {
+                        if !this.handle_api_error(&e, window, cx) {
+                            window.push_notification(Notification::error(e.to_string()), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_cipher(&mut self, raw: Value, cx: &mut Context<Self>) {
+        self.session.vault.upsert_raw_cipher(raw);
+        self.refresh_visible(cx);
+        self.persist(false, cx);
+    }
+
+    fn attach_file(&mut self, item_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_jobs.contains(&item_id) {
+            return;
+        }
+        let item_key = match self.session.vault.item_key(&item_id) {
+            Ok(key) => key,
+            Err(e) => {
+                window.push_notification(Notification::error(e.to_string()), cx);
+                return;
+            }
+        };
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Attach".into()),
+        });
+        let api = self.session.api.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match prompt.await {
+                Ok(Ok(Some(mut paths))) if !paths.is_empty() => paths.remove(0),
+                _ => return,
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let target = item_id.clone();
+                let task = cx.background_spawn(async move {
+                    let unreadable = |e: std::io::Error| Error::Storage(format!("could not read the file: {e}"));
+                    if std::fs::metadata(&path).map_err(unreadable)?.len() > MAX_ATTACHMENT {
+                        return Err(Error::Protocol("Files can be up to 500 MB.".into()));
+                    }
+                    let name = path.file_name().map_or("attachment".into(), |n| n.to_string_lossy().into_owned());
+                    let data = std::fs::read(&path).map_err(unreadable)?;
+                    let upload = AttachmentUpload::encrypt(&item_key, &name, &data)?;
+                    drop(data);
+                    let raw = api.upload_attachment(&target, &upload)?;
+                    if raw.get("id").is_some() { Ok(raw) } else { api.get_cipher(&target) }
+                });
+                this.run_file_job(
+                    item_id,
+                    task,
+                    |this, raw, window, cx| {
+                        this.apply_cipher(raw, cx);
+                        window.push_notification(Notification::success("File attached.").autohide(true), cx);
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    fn download_attachment(
+        &mut self,
+        item_id: String,
+        attachment_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_jobs.contains(&attachment_id) {
+            return;
+        }
+        let Some(attachment) =
+            self.session.vault.item(&item_id).and_then(|i| i.attachments.iter().find(|a| a.id == attachment_id))
+        else {
+            return;
+        };
+        let name = safe_file_name(&attachment.file_name);
+        let key = match self.session.vault.attachment_key(&item_id, &attachment_id) {
+            Ok(key) => key,
+            Err(e) => {
+                window.push_notification(Notification::error(e.to_string()), cx);
+                return;
+            }
+        };
+        let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
+        let prompt = cx.prompt_for_new_path(&dir, Some(&name));
+        let api = self.session.api.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match prompt.await {
+                Ok(Ok(Some(path))) => path,
+                _ => return,
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let target = attachment_id.clone();
+                let task = cx.background_spawn(async move {
+                    let data = api.download_attachment(&item_id, &target)?;
+                    let plain = key.decrypt_file(&data).map_err(|_| {
+                        Error::Crypto("the downloaded file could not be decrypted, so it was not saved".into())
+                    })?;
+                    std::fs::write(&path, plain)
+                        .map_err(|e| Error::Storage(format!("could not save the file: {e}")))?;
+                    Ok(path)
+                });
+                this.run_file_job(
+                    attachment_id,
+                    task,
+                    |_, path, window, cx| {
+                        let msg = format!("Saved to {}.", path.display());
+                        window.push_notification(Notification::success(msg).autohide(true), cx);
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_delete_attachment(
+        &mut self,
+        item_id: String,
+        attachment_id: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            let (item_id, attachment_id) = (item_id.clone(), attachment_id.clone());
+            alert
+                .title(format!("Delete “{name}”?"))
+                .description("You cannot undo this.")
+                .confirm()
+                .ok_text("Delete")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let (item_id, attachment_id) = (item_id.clone(), attachment_id.clone());
+                    let _ = view.update(cx, |this, cx| this.delete_attachment(item_id, attachment_id, window, cx));
+                    true
+                })
+                .on_cancel(|_, _, _| true)
+        });
+    }
+
+    fn delete_attachment(
+        &mut self,
+        item_id: String,
+        attachment_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let api = self.session.api.clone();
+        let target = attachment_id.clone();
+        let task = cx.background_spawn(async move {
+            let raw = api.delete_attachment(&item_id, &target)?;
+            if raw.get("id").is_some() { Ok(raw) } else { api.get_cipher(&item_id) }
+        });
+        self.run_file_job(
+            attachment_id,
+            task,
+            |this, raw, window, cx| {
+                this.apply_cipher(raw, cx);
+                window.push_notification(Notification::success("Attachment deleted.").autohide(true), cx);
+            },
+            window,
+            cx,
+        );
+    }
+
     fn open_folder_dialog(&mut self, folder: Option<(String, String)>, window: &mut Window, cx: &mut Context<Self>) {
         let initial = folder.as_ref().map(|(_, n)| n.clone()).unwrap_or_default();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Folder name").default_value(initial));
-        input.update(cx, |s, cx| s.focus(window, cx));
+        let first_focus = input.clone();
         let view = cx.entity().downgrade();
         let title = if folder.is_some() { "Edit folder" } else { "New folder" };
         let enter_id = folder.as_ref().map(|(id, _)| id.clone());
@@ -781,6 +1105,7 @@ impl VaultView {
                 )
                 .text_color(cx.theme().foreground)
         });
+        first_focus.update(cx, |s, cx| s.focus(window, cx));
     }
 
     fn save_folder(&mut self, id: Option<String>, name: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -845,9 +1170,10 @@ impl VaultView {
     }
 
     fn open_generator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let panel = cx.new(GeneratorPanel::new);
+        let email = self.session.account.email.clone();
+        let panel = cx.new(|cx| GeneratorPanel::new(email, window, cx));
         window.open_dialog(cx, move |dialog, _, _| {
-            dialog.close_button(false).title(dialog_title("Password generator")).w(px(460.)).child(panel.clone())
+            dialog.close_button(false).title(dialog_title("Generator")).w(px(460.)).child(panel.clone())
         });
     }
 
@@ -895,10 +1221,117 @@ impl VaultView {
                     page.update(cx, |p, cx| p.connection_saved(cx));
                     this.sync(cx);
                 }
+                SettingsEvent::EnablePin { pin, ask_on_start } => {
+                    this.enable_pin(page.clone(), pin.clone(), *ask_on_start, window, cx)
+                }
+                SettingsEvent::DisablePin => this.disable_pin(page.clone(), window, cx),
+                SettingsEvent::EnableHello => this.enable_hello(page.clone(), window, cx),
+                SettingsEvent::DisableHello => this.disable_hello(page.clone(), window, cx),
             },
         ));
         self.settings = Some(page);
         cx.notify();
+    }
+
+    fn quick_unlock_changed(
+        &self,
+        page: &Entity<SettingsPage>,
+        message: &'static str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let pin = self.session.account.pin.as_ref().map(|p| p.ask_on_start);
+        let hello = state::store(cx).hello_unlock().is_some();
+        page.update(cx, |p, cx| p.set_quick_unlock(pin, hello, cx));
+        window.push_notification(Notification::success(message).autohide(true), cx);
+    }
+
+    fn enable_pin(
+        &mut self,
+        page: Entity<SettingsPage>,
+        pin: String,
+        ask_on_start: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (user_key, account) = (self.session.vault.user_key().clone(), self.session.account.clone());
+        let task = cx.background_spawn(async move {
+            let setup = quick_unlock::pin_setup(&user_key, &pin, ask_on_start)?;
+            let wrapped = quick_unlock::wrap_with_pin(&user_key, &pin, &account)?;
+            Ok::<_, Error>((setup, wrapped))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let store = state::store(cx);
+                let saved = result.and_then(|(setup, wrapped)| {
+                    this.session.account.pin = Some(setup);
+                    store.save_account(&this.session.account)?;
+                    store.save_pin_key(if ask_on_start { None } else { Some(&wrapped) })?;
+                    crate::quick_unlock::set_pin_key(Some(wrapped), cx);
+                    Ok(())
+                });
+                match saved {
+                    Ok(()) => this.quick_unlock_changed(&page, "PIN unlock is on.", window, cx),
+                    Err(e) => {
+                        this.session.account.pin = None;
+                        window.push_notification(Notification::error(format!("Could not turn on PIN unlock: {e}")), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn disable_pin(&mut self, page: Entity<SettingsPage>, window: &mut Window, cx: &mut Context<Self>) {
+        self.session.account.pin = None;
+        let store = state::store(cx);
+        crate::quick_unlock::set_pin_key(None, cx);
+        if let Err(e) = store.save_account(&self.session.account).and_then(|_| store.save_pin_key(None)) {
+            window.push_notification(Notification::error(format!("Could not turn off PIN unlock: {e}")), cx);
+            return;
+        }
+        self.quick_unlock_changed(&page, "PIN unlock is off.", window, cx);
+    }
+
+    fn enable_hello(&mut self, page: Entity<SettingsPage>, window: &mut Window, cx: &mut Context<Self>) {
+        page.update(cx, |p, cx| p.set_hello_busy(true, cx));
+        let user_key = self.session.vault.user_key().clone();
+        let store = state::store(cx);
+        let task = cx.background_spawn(async move {
+            let challenge = quick_unlock::new_hello_challenge();
+            let signature = crate::hello::sign(store.service(), &challenge, true)?;
+            HelloUnlock::new(&user_key, &challenge, &signature).map_err(|e| HelloError::Failed(e.to_string()))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let saved = result.and_then(|hello| {
+                    state::store(cx).save_hello_unlock(Some(&hello)).map_err(|e| HelloError::Failed(e.to_string()))
+                });
+                match saved {
+                    Ok(()) => this.quick_unlock_changed(&page, "Windows Hello unlock is on.", window, cx),
+                    Err(e) => {
+                        page.update(cx, |p, cx| p.set_hello_busy(false, cx));
+                        if let HelloError::Failed(message) = e {
+                            window.push_notification(Notification::error(message), cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn disable_hello(&mut self, page: Entity<SettingsPage>, window: &mut Window, cx: &mut Context<Self>) {
+        let store = state::store(cx);
+        if let Err(e) = store.save_hello_unlock(None) {
+            window.push_notification(Notification::error(format!("Could not turn off Windows Hello: {e}")), cx);
+            return;
+        }
+        let name = store.service().to_string();
+        cx.background_spawn(async move { crate::hello::delete(&name) }).detach();
+        self.quick_unlock_changed(&page, "Windows Hello unlock is off.", window, cx);
     }
 
     fn export(
@@ -1154,6 +1587,7 @@ impl VaultView {
             }
             Guarded::Clone => self.clone_item(&item_id, window, cx),
             Guarded::CheckLeaks => self.check_leaks(item_id, window, cx),
+            Guarded::Download(attachment_id) => self.download_attachment(item_id, attachment_id, window, cx),
         }
     }
 
@@ -1374,7 +1808,7 @@ impl VaultView {
                             .ghost()
                             .small()
                             .icon(icon(Ico::WandSparkles))
-                            .tooltip("Password generator (Ctrl+G)")
+                            .tooltip("Generator (Ctrl+G)")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_generator(window, cx))),
                     )
                     .child(
@@ -1484,11 +1918,20 @@ impl VaultView {
             )
             .child(body)
     }
+    fn favicon(&self, item: &VaultItem, cx: &mut Context<Self>) -> Option<PathBuf> {
+        if !state::settings(cx).show_icons {
+            return None;
+        }
+        let host = icons::item_icon_host(item)?;
+        self.icons.update(cx, |loader, cx| loader.get(&host, cx))
+    }
+
     fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
         range
             .filter_map(|ix| {
                 let item = &self.session.vault.items[*self.visible.get(ix)?];
+                let favicon = self.favicon(item, cx);
                 let id = item.id.clone();
                 let active = self.selected.as_deref() == Some(item.id.as_str());
                 let subtitle = item.subtitle();
@@ -1516,11 +1959,12 @@ impl VaultView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(icon(kind_icon(item.kind)).size(px(16.)).text_color(if active {
-                                            theme.primary
-                                        } else {
-                                            theme.muted_foreground
-                                        })),
+                                        .child(item_avatar(
+                                            item.kind,
+                                            favicon,
+                                            16.,
+                                            if active { theme.primary } else { theme.muted_foreground },
+                                        )),
                                 )
                                 .child(
                                     v_flex()
@@ -1735,6 +2179,7 @@ impl VaultView {
 
     fn render_detail(&mut self, item: VaultItem, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let favicon = self.favicon(&item, cx);
         let mut groups: Vec<AnyElement> = Vec::new();
 
         let mut primary = Vec::new();
@@ -1833,6 +2278,61 @@ impl VaultView {
             groups.extend(Self::group(vec![note], cx));
         }
 
+        let can_change_files = item.editable && !item.deleted && !item.decrypt_failed;
+        let files: Vec<AnyElement> = item
+            .attachments
+            .iter()
+            .map(|a| {
+                let busy = self.file_jobs.contains(&a.id);
+                let (dl_item, dl_id) = (item.id.clone(), a.id.clone());
+                let (del_item, del_id, del_name) = (item.id.clone(), a.id.clone(), a.file_name.clone());
+                h_flex()
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .child(field_icon(Ico::File, cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().truncate().child(a.file_name.clone()))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(format_size(a.size))),
+                    )
+                    .child(
+                        btn(SharedString::from(format!("download-{}", a.id)))
+                            .ghost()
+                            .xsmall()
+                            .icon(icon(Ico::Download))
+                            .tooltip("Download")
+                            .loading(busy)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.guarded(&dl_item, Guarded::Download(dl_id.clone()), window, cx)
+                            })),
+                    )
+                    .when(can_change_files, |el| {
+                        el.child(
+                            btn(SharedString::from(format!("delete-file-{}", a.id)))
+                                .ghost()
+                                .xsmall()
+                                .icon(icon(Ico::Trash))
+                                .tooltip("Delete attachment")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.confirm_delete_attachment(
+                                        del_item.clone(),
+                                        del_id.clone(),
+                                        del_name.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        groups.extend(Self::group(files, cx));
+
         let history: Vec<AnyElement> = item
             .password_history
             .iter()
@@ -1862,9 +2362,6 @@ impl VaultView {
         }
         if item.passkey_count > 0 {
             meta.push("Has a passkey".into());
-        }
-        if item.attachment_count > 0 {
-            meta.push(format!("{} attachment(s), managed in the web vault", item.attachment_count));
         }
         if let Some(date) = &item.archived_date {
             meta.push(format!("Archived {}", format_date(date)));
@@ -1901,7 +2398,8 @@ impl VaultView {
                 )
         } else {
             let (fav_id, edit_id, trash_id) = (id.clone(), id.clone(), id.clone());
-            let (clone_id, archive_id) = (id.clone(), id.clone());
+            let (clone_id, archive_id, attach_id) = (id.clone(), id.clone(), id.clone());
+            let uploading = self.file_jobs.contains(&item.id);
             let archived = item.is_archived();
             let can_archive = self.session.vault.supports_archive || archived;
             h_flex()
@@ -1942,6 +2440,19 @@ impl VaultView {
                             .tooltip(if archived { "Move out of the archive" } else { "Archive" })
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.set_archived(archive_id.clone(), !archived, window, cx)
+                            })),
+                    )
+                })
+                .when(can_change_files, |el| {
+                    el.child(
+                        btn("attach")
+                            .ghost()
+                            .small()
+                            .icon(icon(Ico::Paperclip))
+                            .tooltip(if uploading { "Uploading…" } else { "Attach a file" })
+                            .loading(uploading)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.attach_file(attach_id.clone(), window, cx)
                             })),
                     )
                 })
@@ -1987,7 +2498,7 @@ impl VaultView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(icon(kind_icon(item.kind)).size(px(20.)).text_color(theme.muted_foreground)),
+                            .child(item_avatar(item.kind, favicon, 20., theme.muted_foreground)),
                     )
                     .child(
                         v_flex()

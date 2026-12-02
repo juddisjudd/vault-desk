@@ -8,11 +8,23 @@ use serde_json::{Value, json};
 
 use crate::crypto::KdfParams;
 use crate::error::{Error, Result};
+use crate::icons::{MAX_ICON_BYTES, looks_like_image};
 use crate::json::{normalize_keys, str_field};
+use crate::vault::AttachmentUpload;
 
 pub const CLIENT_NAME: &str = "desktop";
 pub const CLIENT_VERSION: &str = "2026.11.0";
 const MAX_BODY: u64 = 256 * 1024 * 1024;
+const MAX_FILE: u64 = 600 * 1024 * 1024;
+const FILE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const ICON_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy)]
+enum Payload<'a> {
+    EmptyJson,
+    Json(&'a Value),
+    Raw { content_type: &'a str, bytes: &'a [u8] },
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Header {
@@ -140,6 +152,7 @@ struct Tokens {
 #[derive(Clone)]
 pub struct ApiClient {
     agent: ureq::Agent,
+    outside_agent: ureq::Agent,
     base: String,
     headers: Vec<Header>,
     device: DeviceInfo,
@@ -165,14 +178,22 @@ impl ApiClient {
         let base = normalize_server_url(server_url)?;
         let tls = ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build();
         let config = ureq::Agent::config_builder()
-            .tls_config(tls)
+            .tls_config(tls.clone())
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(60)))
             .user_agent(format!("VaultDesk/{}", env!("CARGO_PKG_VERSION")))
             .build();
+        let outside_config = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .http_status_as_error(false)
+            .max_redirects(3)
+            .timeout_global(Some(Duration::from_secs(60)))
+            .user_agent(format!("VaultDesk/{}", env!("CARGO_PKG_VERSION")))
+            .build();
         Ok(Self {
             agent: ureq::Agent::new_with_config(config),
+            outside_agent: ureq::Agent::new_with_config(outside_config),
             base,
             headers: headers.into_iter().filter(|h| !h.name.trim().is_empty()).collect(),
             device,
@@ -182,6 +203,14 @@ impl ApiClient {
 
     pub fn base_url(&self) -> &str {
         &self.base
+    }
+
+    pub(crate) fn custom_headers(&self) -> &[Header] {
+        &self.headers
+    }
+
+    pub(crate) fn device_identifier(&self) -> &str {
+        &self.device.identifier
     }
 
     pub fn set_headers(&mut self, headers: Vec<Header>) {
@@ -361,7 +390,7 @@ impl ApiClient {
         Ok(access)
     }
 
-    fn access_token(&self, force_refresh: bool) -> Result<String> {
+    pub(crate) fn access_token(&self, force_refresh: bool) -> Result<String> {
         let tokens = self.tokens.lock().unwrap().clone().ok_or(Error::SessionExpired)?;
         if !force_refresh && !tokens.access.is_empty() && Instant::now() < tokens.expires_at {
             return Ok(tokens.access);
@@ -370,6 +399,10 @@ impl ApiClient {
     }
 
     fn authed(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        self.authed_with(method, path, body.map_or(Payload::EmptyJson, Payload::Json))
+    }
+
+    fn authed_with(&self, method: &str, path: &str, body: Payload<'_>) -> Result<Value> {
         let mut force = false;
         loop {
             let token = self.access_token(force)?;
@@ -382,8 +415,14 @@ impl ApiClient {
                     let req = if method == "POST" { self.agent.post(&url) } else { self.agent.put(&url) };
                     let req = self.decorate(req).header("Authorization", &auth);
                     Self::read(match body {
-                        Some(b) => req.send_json(b),
-                        None => req.send_json(json!({})),
+                        Payload::Json(b) => req.send_json(b),
+                        Payload::EmptyJson => req.send_json(json!({})),
+                        Payload::Raw { content_type, bytes } => req
+                            .header("Content-Type", content_type)
+                            .config()
+                            .timeout_global(Some(FILE_TIMEOUT))
+                            .build()
+                            .send(bytes),
                     })
                 }
                 _ => unreachable!("unsupported method {method}"),
@@ -446,6 +485,162 @@ impl ApiClient {
 
     pub fn delete_folder(&self, id: &str) -> Result<()> {
         self.authed("DELETE", &format!("/api/folders/{id}"), None).map(|_| ())
+    }
+
+    fn icons_base(&self) -> String {
+        match self.base.as_str() {
+            "https://vault.bitwarden.com" => "https://icons.bitwarden.net".into(),
+            "https://vault.bitwarden.eu" => "https://icons.bitwarden.eu".into(),
+            base => format!("{base}/icons"),
+        }
+    }
+
+    fn on_own_server(&self, url: &str) -> bool {
+        url.strip_prefix(&self.base).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
+    }
+
+    // Vaultwarden behind a proxy that hides the scheme hands out http links to itself.
+    fn upgrade_own_link(&self, url: &str) -> String {
+        match (url.strip_prefix("http://"), self.base.strip_prefix("https://")) {
+            (Some(rest), Some(_)) if self.on_own_server(&format!("https://{rest}")) => format!("https://{rest}"),
+            _ => url.to_string(),
+        }
+    }
+
+    fn get_file(&self, url: &str, accept: &str, timeout: Duration) -> Result<ureq::http::Response<ureq::Body>> {
+        let send = |req: ureq::RequestBuilder<ureq::typestate::WithoutBody>| {
+            req.header("Accept", accept)
+                .config()
+                .timeout_global(Some(timeout))
+                .build()
+                .call()
+                .map_err(|e| Error::Network(e.to_string()))
+        };
+        let url = if url.starts_with('/') { format!("{}{url}", self.base) } else { self.upgrade_own_link(url) };
+        if !self.on_own_server(&url) {
+            return send(self.outside_agent.get(&url));
+        }
+        let mut req = self.agent.get(&url);
+        for h in &self.headers {
+            req = req.header(h.name.trim(), h.value.trim());
+        }
+        let resp = send(req)?;
+        if !(300..400).contains(&resp.status().as_u16()) {
+            return Ok(resp);
+        }
+        let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or_default();
+        if location.contains("cloudflareaccess.com") || location.contains("/cdn-cgi/access/") {
+            return Err(Error::CloudflareAccess);
+        }
+        if !location.starts_with("https://") {
+            return Err(Error::Redirected(location.to_string()));
+        }
+        // Files and icons can live on an outside service, which must never see the Cloudflare Access token.
+        send(self.outside_agent.get(location))
+    }
+
+    pub fn fetch_icon(&self, host: &str) -> Result<Option<Vec<u8>>> {
+        let mut resp = self.get_file(&format!("{}/{host}/icon.png", self.icons_base()), "image/*", ICON_TIMEOUT)?;
+        let status = resp.status().as_u16();
+        if status >= 500 {
+            return Err(Error::Server { status, message: "The icon service failed.".into() });
+        }
+        if !(200..300).contains(&status) {
+            return Ok(None);
+        }
+        let bytes = resp
+            .body_mut()
+            .with_config()
+            .limit(MAX_ICON_BYTES)
+            .read_to_vec()
+            .map_err(|e| Error::Network(e.to_string()))?;
+        Ok(looks_like_image(&bytes).then_some(bytes))
+    }
+
+    pub fn download_attachment(&self, cipher_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
+        let info = self.authed("GET", &format!("/api/ciphers/{cipher_id}/attachment/{attachment_id}"), None)?;
+        let url = str_field(&info, "url").ok_or_else(|| Error::Protocol("The server gave no download link.".into()))?;
+        let mut resp = self.get_file(&url, "*/*", FILE_TIMEOUT)?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(Error::Server { status, message: "The server could not send the file.".into() });
+        }
+        resp.body_mut().with_config().limit(MAX_FILE).read_to_vec().map_err(|e| Error::Network(e.to_string()))
+    }
+
+    pub fn upload_attachment(&self, cipher_id: &str, upload: &AttachmentUpload) -> Result<Value> {
+        let created = self.authed(
+            "POST",
+            &format!("/api/ciphers/{cipher_id}/attachment/v2"),
+            Some(&json!({
+                "key": upload.key,
+                "fileName": upload.file_name,
+                "fileSize": upload.data.len(),
+                "adminRequest": false,
+            })),
+        )?;
+        let attachment_id = str_field(&created, "attachmentId")
+            .ok_or_else(|| Error::Protocol("The server did not accept the attachment.".into()))?;
+        let sent = match created.get("fileUploadType").and_then(Value::as_u64) {
+            Some(0) => {
+                let boundary = format!("----VaultDesk{}", uuid::Uuid::new_v4().simple());
+                let mut body = format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"data\"; filename=\"{}\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+                    upload.file_name
+                )
+                .into_bytes();
+                body.extend_from_slice(&upload.data);
+                body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+                let content_type = format!("multipart/form-data; boundary={boundary}");
+                self.authed_with(
+                    "POST",
+                    &format!("/api/ciphers/{cipher_id}/attachment/{attachment_id}"),
+                    Payload::Raw { content_type: &content_type, bytes: &body },
+                )
+                .map(|_| ())
+            }
+            Some(1) => str_field(&created, "url")
+                .ok_or_else(|| Error::Protocol("The server gave no upload link.".into()))
+                .and_then(|url| self.put_azure_blob(&url, &upload.data)),
+            other => Err(Error::Protocol(format!("Unsupported upload type {other:?}."))),
+        };
+        if let Err(e) = sent {
+            let _ = self.delete_attachment(cipher_id, &attachment_id);
+            return Err(e);
+        }
+        Ok(created.get("cipherResponse").cloned().unwrap_or(Value::Null))
+    }
+
+    fn put_azure_blob(&self, url: &str, data: &[u8]) -> Result<()> {
+        let version = url
+            .split_once('?')
+            .and_then(|(_, query)| query.split('&').find_map(|p| p.strip_prefix("sv=")))
+            .unwrap_or("2020-04-08");
+        let date = jiff::Timestamp::now().strftime("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let resp = self
+            .outside_agent
+            .put(url)
+            .header("x-ms-date", &date)
+            .header("x-ms-version", version)
+            .header("x-ms-blob-type", "BlockBlob")
+            .config()
+            .timeout_global(Some(FILE_TIMEOUT))
+            .build()
+            .send(data)
+            .map_err(|e| Error::Network(e.to_string()))?;
+        match resp.status().as_u16() {
+            201 => Ok(()),
+            status => Err(Error::Server { status, message: "The file storage refused the upload.".into() }),
+        }
+    }
+
+    pub fn delete_attachment(&self, cipher_id: &str, attachment_id: &str) -> Result<Value> {
+        let resp = self.authed("DELETE", &format!("/api/ciphers/{cipher_id}/attachment/{attachment_id}"), None)?;
+        Ok(resp.get("cipher").cloned().unwrap_or(Value::Null))
+    }
+
+    pub fn get_cipher(&self, id: &str) -> Result<Value> {
+        self.authed("GET", &format!("/api/ciphers/{id}"), None)
     }
 }
 
@@ -563,6 +758,43 @@ pub fn extract_error_message(body: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_headers_stay_on_the_own_server() {
+        let device = DeviceInfo::for_this_platform("test".into());
+        let api = ApiClient::new("https://vault.example.com", Vec::new(), device).unwrap();
+        assert!(api.on_own_server("https://vault.example.com"));
+        assert!(api.on_own_server("https://vault.example.com/attachments/c/a?token=x"));
+        assert!(!api.on_own_server("https://vault.example.com.evil.net/attachments"));
+        assert!(!api.on_own_server("https://vault.example.community/x"));
+        assert!(!api.on_own_server("https://blob.core.windows.net/x"));
+        assert!(!api.on_own_server("http://vault.example.com/x"));
+    }
+
+    #[test]
+    fn own_http_links_become_https() {
+        let device = DeviceInfo::for_this_platform("test".into());
+        let api = ApiClient::new("https://vault.example.com", Vec::new(), device.clone()).unwrap();
+        assert_eq!(
+            api.upgrade_own_link("http://vault.example.com/attachments/c/a?token=x"),
+            "https://vault.example.com/attachments/c/a?token=x"
+        );
+        assert_eq!(api.upgrade_own_link("http://vault.example.com.evil.net/x"), "http://vault.example.com.evil.net/x");
+        assert_eq!(api.upgrade_own_link("http://other.example.com/x"), "http://other.example.com/x");
+        assert_eq!(api.upgrade_own_link("https://blob.core.windows.net/x"), "https://blob.core.windows.net/x");
+        let plain = ApiClient::new("http://vault.local:8080", Vec::new(), device).unwrap();
+        assert_eq!(plain.upgrade_own_link("http://vault.local:8080/x"), "http://vault.local:8080/x");
+    }
+
+    // Reaches Bitwarden's public icon service.
+    #[test]
+    #[ignore]
+    fn fetches_a_public_icon() {
+        let device = DeviceInfo::for_this_platform("test".into());
+        let api = ApiClient::new("https://vault.bitwarden.com", Vec::new(), device).unwrap();
+        let bytes = api.fetch_icon("github.com").unwrap().expect("an icon");
+        assert!(looks_like_image(&bytes));
+    }
 
     #[test]
     fn parses_two_factor_providers() {

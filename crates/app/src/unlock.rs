@@ -1,81 +1,183 @@
 use gpui_kit::component::button::{ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, Sizable, StyledExt, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Sizable, StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use vault_desk_core::Error;
-use vault_desk_core::session;
+use vault_desk_core::quick_unlock::{self, HelloUnlock};
+use vault_desk_core::session::{self, Session};
+use vault_desk_core::store::AccountState;
 
 use crate::app::AppView;
-use crate::state;
-use crate::ui::{brand_mark, btn, error_text, field};
+use crate::hello::{self, HelloError};
+use crate::ui::{Ico, brand_mark, btn, error_text, field, icon};
+use crate::{quick_unlock as quick, state};
+
+enum HelloFailure {
+    Canceled,
+    WrongKey,
+    Other(String),
+}
 
 pub struct UnlockView {
     app: WeakEntity<AppView>,
     password: Entity<InputState>,
-    email: String,
-    server: String,
+    pin: Entity<InputState>,
+    account: Option<AccountState>,
+    pin_key: Option<String>,
+    use_pin: bool,
+    hello: Option<HelloUnlock>,
     busy: bool,
+    hello_busy: bool,
     error: Option<SharedString>,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl UnlockView {
     pub fn new(app: WeakEntity<AppView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let account = state::store(cx).load_account().ok().flatten();
+        let store = state::store(cx);
+        let account = store.load_account().ok().flatten();
+        let pin_key = quick::pin_key(cx);
         let password = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Master password"));
-        let subscription =
-            cx.subscribe_in(&password, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::PressEnter { .. } => this.unlock(window, cx),
-                InputEvent::Change if this.error.is_some() => {
-                    this.error = None;
-                    cx.notify();
-                }
-                _ => {}
-            });
-        password.update(cx, |s, cx| s.focus(window, cx));
+        let pin = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("PIN"));
+        let subscriptions = [&password, &pin]
+            .map(|input| {
+                cx.subscribe_in(input, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::PressEnter { .. } => this.unlock(window, cx),
+                    InputEvent::Change if this.error.is_some() => {
+                        this.error = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                })
+            })
+            .into();
+        let use_pin = pin_key.is_some();
+        let focused = if use_pin { &pin } else { &password };
+        focused.update(cx, |s, cx| s.focus(window, cx));
         Self {
             app,
             password,
-            email: account.as_ref().map(|a| a.email.clone()).unwrap_or_default(),
-            server: account.map(|a| a.server_url).unwrap_or_default(),
+            pin,
+            account,
+            pin_key,
+            use_pin,
+            hello: store.hello_unlock(),
             busy: false,
+            hello_busy: false,
             error: None,
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         }
     }
 
+    fn use_pin(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.use_pin = on && self.pin_key.is_some();
+        self.error = None;
+        let input = if self.use_pin { &self.pin } else { &self.password };
+        input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn open(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [&self.password, &self.pin] {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        let app = self.app.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = app.update(cx, |app, cx| app.show_vault(session, window, cx));
+        });
+    }
+
     fn unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.hello_busy {
             return;
         }
-        let password = self.password.read(cx).value().to_string();
-        if password.is_empty() {
+        let secret = if self.use_pin { &self.pin } else { &self.password }.read(cx).value().to_string();
+        if secret.is_empty() {
             return;
         }
+        let pin = self.use_pin.then(|| (self.account.clone(), self.pin_key.clone()));
         self.busy = true;
         self.error = None;
         cx.notify();
         let store = state::store(cx);
         let device_id = state::settings(cx).device_id.clone();
-        let task = cx.background_spawn(async move { session::unlock(&store, &device_id, &password) });
+        let task = cx.background_spawn(async move {
+            match pin {
+                Some((Some(account), Some(wrapped))) => {
+                    let user_key = quick_unlock::unwrap_with_pin(&secret, &account, &wrapped)?;
+                    session::unlock_with_key(&store, &device_id, user_key)
+                }
+                Some(_) => Err(Error::Storage("PIN unlock is not set up".into())),
+                None => session::unlock(&store, &device_id, &secret),
+            }
+        });
+        let with_pin = self.use_pin;
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
-                    Ok(session) => {
-                        this.password.update(cx, |s, cx| s.set_value("", window, cx));
-                        let app = this.app.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = app.update(cx, |app, cx| app.show_vault(session, window, cx));
-                        });
+                    Ok(session) => this.open(session, window, cx),
+                    Err(Error::WrongPassword) if with_pin => {
+                        this.pin.update(cx, |s, cx| s.set_value("", window, cx));
+                        match quick::pin_failed(cx) {
+                            0 => {
+                                this.pin_key = None;
+                                this.use_pin(false, window, cx);
+                                this.error = Some("Too many wrong PINs. Unlock with your master password.".into());
+                            }
+                            1 => this.error = Some("Wrong PIN. 1 try left.".into()),
+                            left => this.error = Some(format!("Wrong PIN. {left} tries left.").into()),
+                        }
                     }
                     Err(Error::WrongPassword) => {
                         this.error = Some("Wrong master password.".into());
                         this.password.update(cx, |s, cx| s.focus(window, cx));
                     }
                     Err(e) => this.error = Some(e.to_string().into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn unlock_with_hello(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(saved) = self.hello.clone() else { return };
+        if self.busy || self.hello_busy {
+            return;
+        }
+        self.hello_busy = true;
+        self.error = None;
+        cx.notify();
+        let store = state::store(cx);
+        let device_id = state::settings(cx).device_id.clone();
+        let task = cx.background_spawn(async move {
+            let challenge = saved.challenge().map_err(|e| HelloFailure::Other(e.to_string()))?;
+            let signature = hello::sign(store.service(), &challenge, false).map_err(|e| match e {
+                HelloError::Canceled => HelloFailure::Canceled,
+                HelloError::Failed(message) => HelloFailure::Other(message),
+            })?;
+            let user_key = saved.unwrap(&signature).map_err(|_| HelloFailure::WrongKey)?;
+            session::unlock_with_key(&store, &device_id, user_key).map_err(|e| HelloFailure::Other(e.to_string()))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.hello_busy = false;
+                match result {
+                    Ok(session) => this.open(session, window, cx),
+                    Err(HelloFailure::Canceled) => {}
+                    Err(HelloFailure::WrongKey) => {
+                        let _ = state::store(cx).save_hello_unlock(None);
+                        this.hello = None;
+                        this.error = Some(
+                            "Windows Hello could not unlock your vault. Unlock with your master password, then turn Windows Hello on again in Settings."
+                                .into(),
+                        );
+                    }
+                    Err(HelloFailure::Other(message)) => this.error = Some(message.into()),
                 }
                 cx.notify();
             });
@@ -105,7 +207,20 @@ impl UnlockView {
 impl Render for UnlockView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let host = self.server.trim_start_matches("https://").trim_start_matches("http://").to_string();
+        let account = self.account.as_ref();
+        let email = account.map(|a| a.email.clone()).unwrap_or_default();
+        let server = account.map(|a| a.server_url.as_str()).unwrap_or_default();
+        let host = server.trim_start_matches("https://").trim_start_matches("http://").to_string();
+        let secret = if self.use_pin {
+            field(&self.pin).large().aria_label("PIN").mask_toggle()
+        } else {
+            field(&self.password).large().aria_label("Master password").mask_toggle()
+        };
+        let switch_label = match (self.use_pin, self.pin_key.is_some()) {
+            (true, _) => Some("Use master password"),
+            (false, true) => Some("Use PIN"),
+            (false, false) => None,
+        };
         v_flex().size_full().items_center().justify_center().child(
             v_flex()
                 .w(px(340.))
@@ -114,14 +229,14 @@ impl Render for UnlockView {
                     v_flex().items_center().gap_3().child(brand_mark(56., cx)).child(
                         v_flex()
                             .items_center()
-                            .child(div().text_base().font_medium().child(self.email.clone()))
+                            .child(div().text_base().font_medium().child(email))
                             .child(div().text_xs().text_color(theme.muted_foreground).child(host)),
                     ),
                 )
                 .child(
                     v_flex()
                         .gap_3()
-                        .child(field(&self.password).large().aria_label("Master password").mask_toggle())
+                        .child(secret)
                         .children(self.error.clone().map(|e| error_text(e, cx).px_1()))
                         .child(
                             btn("unlock")
@@ -129,13 +244,37 @@ impl Render for UnlockView {
                                 .label("Unlock")
                                 .w_full()
                                 .loading(self.busy)
+                                .disabled(self.hello_busy)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.unlock(window, cx))),
-                        ),
+                        )
+                        .when(self.hello.is_some(), |el| {
+                            el.child(
+                                btn("unlock-hello")
+                                    .outline()
+                                    .icon(icon(Ico::ScanFace))
+                                    .label("Unlock with Windows Hello")
+                                    .w_full()
+                                    .loading(self.hello_busy)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.unlock_with_hello(window, cx)
+                                    })),
+                            )
+                        }),
                 )
                 .child(
-                    h_flex().justify_center().child(
-                        btn("logout").ghost().small().label("Log out").on_click(cx.listener(Self::confirm_logout)),
-                    ),
+                    h_flex()
+                        .justify_center()
+                        .gap_2()
+                        .when_some(switch_label, |el, label| {
+                            let to_pin = !self.use_pin;
+                            el.child(btn("switch-secret").ghost().small().label(label).on_click(
+                                cx.listener(move |this, _: &ClickEvent, window, cx| this.use_pin(to_pin, window, cx)),
+                            ))
+                        })
+                        .child(
+                            btn("logout").ghost().small().label("Log out").on_click(cx.listener(Self::confirm_logout)),
+                        ),
                 ),
         )
     }

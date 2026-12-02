@@ -1,17 +1,22 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
 use gpui_kit::component::button::{ButtonVariant, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Disableable, Sizable, StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use vault_desk_core::api::{ApiClient, Header, ServerInfo};
+use vault_desk_core::quick_unlock::MIN_PIN_LENGTH;
 use vault_desk_core::store::ThemePreference;
 use vault_desk_core::transfer::ExportFormat;
 
 use crate::platform;
-use crate::ui::{Ico, btn, error_text, field, field_icon, icon, time_ago, vaultwarden_mark};
+use crate::ui::{Ico, btn, dialog_title, error_text, field, field_icon, icon, time_ago, vaultwarden_mark};
 use crate::updater::{self, UpdateStatus, Updater};
-use crate::{state, theme};
+use crate::{quick_unlock, state, theme};
 
 gpui_kit::actions!(settings_page, [CloseSettings]);
 
@@ -40,6 +45,10 @@ pub enum SettingsEvent {
     ImportPick,
     ImportPassword(String),
     ImportConfirm,
+    EnablePin { pin: String, ask_on_start: bool },
+    DisablePin,
+    EnableHello,
+    DisableHello,
 }
 
 #[derive(Clone, PartialEq)]
@@ -81,6 +90,9 @@ pub struct SettingsPage {
     import_ui: ImportUi,
     import_password: Entity<InputState>,
     updater: Entity<Updater>,
+    pin: Option<bool>,
+    hello: bool,
+    hello_busy: bool,
     section: Section,
     _fetch: Task<()>,
     _updater_sub: Subscription,
@@ -150,10 +162,92 @@ impl SettingsPage {
             import_ui: ImportUi::Idle,
             import_password,
             updater,
+            pin: state::store(cx).load_account().ok().flatten().and_then(|a| a.pin).map(|p| p.ask_on_start),
+            hello: state::store(cx).hello_unlock().is_some(),
+            hello_busy: false,
             section: Section::all()[0],
             _fetch: fetch,
             _updater_sub: updater_sub,
         }
+    }
+
+    pub fn set_quick_unlock(&mut self, pin: Option<bool>, hello: bool, cx: &mut Context<Self>) {
+        self.pin = pin;
+        self.hello = hello;
+        self.hello_busy = false;
+        cx.notify();
+    }
+
+    pub fn set_hello_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        self.hello_busy = busy;
+        cx.notify();
+    }
+
+    fn open_pin_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("PIN"));
+        let first_focus = input.clone();
+        let ask_on_start = Rc::new(Cell::new(true));
+        let error: Rc<RefCell<Option<SharedString>>> = Rc::new(RefCell::new(None));
+        let page = cx.entity().downgrade();
+        let save = {
+            let (input, ask_on_start, error) = (input.clone(), ask_on_start.clone(), error.clone());
+            Rc::new(move |window: &mut Window, cx: &mut App| -> bool {
+                let pin = input.read(cx).value().to_string();
+                if pin.chars().count() < MIN_PIN_LENGTH {
+                    *error.borrow_mut() = Some(format!("Use at least {MIN_PIN_LENGTH} characters.").into());
+                    window.refresh();
+                    return false;
+                }
+                let ask_on_start = ask_on_start.get();
+                let _ = page.update(cx, |_, cx| cx.emit(SettingsEvent::EnablePin { pin, ask_on_start }));
+                true
+            })
+        };
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let (save, on_ok) = (save.clone(), save.clone());
+            let toggle = ask_on_start.clone();
+            dialog
+                .close_button(false)
+                .title(dialog_title("Set a PIN"))
+                .w(px(420.))
+                .on_ok(move |_, window, cx| on_ok(window, cx))
+                .child(
+                    v_flex()
+                        .gap_4()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Unlock VaultDesk with this PIN instead of your master password."),
+                        )
+                        .child(field(&input).mask_toggle())
+                        .children(error.borrow().clone().map(|e| error_text(e, cx)))
+                        .child(
+                            Checkbox::new("pin-ask-on-start")
+                                .cursor_pointer()
+                                .label("Ask for master password when VaultDesk starts")
+                                .checked(ask_on_start.get())
+                                .on_click(move |on: &bool, window, _| {
+                                    toggle.set(*on);
+                                    window.refresh();
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(btn("pin-cancel").ghost().label("Cancel").on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }))
+                                .child(btn("pin-save").primary().label("Turn on").on_click(move |_, window, cx| {
+                                    if save(window, cx) {
+                                        window.close_dialog(cx);
+                                    }
+                                })),
+                        ),
+                )
+        });
+        first_focus.update(cx, |s, cx| s.focus(window, cx));
     }
 
     pub fn set_last_sync(&mut self, last_sync: Option<String>, cx: &mut Context<Self>) {
@@ -739,6 +833,32 @@ impl SettingsPage {
                         });
                     rows.push(row("Lock when Windows locks or sleeps", None, system, cx));
                 }
+                let pin = Self::toggle("pin-unlock", self.pin.is_some(), false, cx, |this, on, window, cx| {
+                    if on {
+                        this.open_pin_dialog(window, cx);
+                    } else {
+                        cx.emit(SettingsEvent::DisablePin);
+                    }
+                });
+                let pin_detail = self.pin.map(|ask_on_start| {
+                    if ask_on_start {
+                        "Asks for your master password when VaultDesk starts.".into()
+                    } else {
+                        "Also works after VaultDesk restarts.".into()
+                    }
+                });
+                rows.push(row("Unlock with PIN", pin_detail, pin, cx));
+                if quick_unlock::hello_supported(cx) || self.hello {
+                    let hello = Self::toggle("hello-unlock", self.hello, self.hello_busy, cx, |_, on, _, cx| {
+                        cx.emit(if on { SettingsEvent::EnableHello } else { SettingsEvent::DisableHello })
+                    });
+                    rows.push(row(
+                        "Unlock with Windows Hello",
+                        Some("Uses your face, fingerprint or Windows Hello PIN.".into()),
+                        hello,
+                        cx,
+                    ));
+                }
                 rows.push(row("Clear copied passwords after", None, clip, cx));
                 if platform::NATIVE_HOOKS {
                     let capture =
@@ -759,7 +879,18 @@ impl SettingsPage {
                     state::update_settings(cx, |s| s.theme = v);
                     theme::apply(v, Some(window), cx);
                 });
-                vec![row("Theme", None, appearance, cx)]
+                let icons = Self::toggle("show-icons", settings.show_icons, false, cx, |_, v, _, cx| {
+                    state::update_settings(cx, |s| s.show_icons = v)
+                });
+                vec![
+                    row("Theme", None, appearance, cx),
+                    row(
+                        "Show website icons",
+                        Some("Your server fetches them, so it can see which websites are in your vault.".into()),
+                        icons,
+                        cx,
+                    ),
+                ]
             }
             Section::Transfer => vec![self.render_import(cx), self.render_export(cx)],
             Section::Connection => vec![self.render_server_row(cx), self.render_cloudflare(cx)],

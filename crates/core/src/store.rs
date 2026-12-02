@@ -6,7 +6,9 @@ use serde_json::Value;
 use crate::api::Header;
 use crate::crypto::KdfParams;
 use crate::error::{Error, Result};
-use crate::generator::PasswordOptions;
+use crate::generator::{PassphraseOptions, PasswordKind, PasswordOptions, UsernameOptions};
+use crate::icons::IconCache;
+use crate::quick_unlock::{HELLO_SECRET, PIN_SECRET, PinSetup};
 
 const KEYRING_SERVICE: &str = "VaultDesk";
 const SETTINGS_FILE: &str = "settings.json";
@@ -33,11 +35,15 @@ pub struct Settings {
     pub allow_screen_capture: bool,
     pub theme: ThemePreference,
     pub generator: PasswordOptions,
+    pub password_kind: PasswordKind,
+    pub passphrase: PassphraseOptions,
+    pub username_generator: UsernameOptions,
     pub tray_icon: bool,
     pub close_to_tray: bool,
     pub start_hidden: bool,
     pub always_on_top: bool,
     pub minimize_on_copy: bool,
+    pub show_icons: bool,
     pub check_for_updates: bool,
 }
 
@@ -53,11 +59,15 @@ impl Default for Settings {
             allow_screen_capture: false,
             theme: ThemePreference::Dark,
             generator: PasswordOptions::default(),
+            password_kind: PasswordKind::default(),
+            passphrase: PassphraseOptions::default(),
+            username_generator: UsernameOptions::default(),
             tray_icon: true,
             close_to_tray: false,
             start_hidden: false,
             always_on_top: false,
             minimize_on_copy: false,
+            show_icons: true,
             check_for_updates: true,
         }
     }
@@ -71,6 +81,8 @@ pub struct AccountState {
     pub kdf: KdfParams,
     pub protected_user_key: String,
     pub last_sync: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<PinSetup>,
 }
 
 #[derive(Clone, Debug)]
@@ -106,6 +118,10 @@ impl Store {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub fn service(&self) -> &str {
+        &self.service
     }
 
     fn read_json<T: DeserializeOwned>(&self, file: &str) -> Result<Option<T>> {
@@ -162,9 +178,16 @@ impl Store {
         self.write_json(CACHE_FILE, cache)
     }
 
+    pub fn icon_cache(&self) -> IconCache {
+        IconCache::new(self.dir.join("icons"))
+    }
+
     pub fn clear_account(&self) -> Result<()> {
         self.remove(ACCOUNT_FILE)?;
         self.remove(CACHE_FILE)?;
+        self.icon_cache().clear()?;
+        self.delete_secret(PIN_SECRET)?;
+        self.delete_secret(HELLO_SECRET)?;
         self.delete_secret("refresh-token")
     }
 
@@ -230,5 +253,7 @@ mod tests {
         assert!(!s.allow_screen_capture);
         assert!(!s.always_on_top);
         assert!(!s.minimize_on_copy);
+        assert_eq!(s.password_kind, PasswordKind::Password);
+        assert_eq!(s.passphrase.words, 6);
     }
 }

@@ -184,6 +184,30 @@ pub struct CustomField {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attachment {
+    pub id: String,
+    pub file_name: String,
+    pub size: u64,
+}
+
+pub struct AttachmentUpload {
+    pub key: String,
+    pub file_name: String,
+    pub data: Vec<u8>,
+}
+
+impl AttachmentUpload {
+    pub fn encrypt(item_key: &SymmetricKey, file_name: &str, data: &[u8]) -> Result<Self> {
+        let attachment_key = SymmetricKey::generate();
+        Ok(Self {
+            key: item_key.encrypt_bytes(&attachment_key.to_bytes())?,
+            file_name: item_key.encrypt_str(file_name)?,
+            data: attachment_key.encrypt_file(data)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PasswordHistoryEntry {
     pub password: String,
     pub last_used: String,
@@ -209,7 +233,7 @@ pub struct VaultItem {
     pub uris: Vec<UriEntry>,
     pub fields: Vec<CustomField>,
     pub password_history: Vec<PasswordHistoryEntry>,
-    pub attachment_count: usize,
+    pub attachments: Vec<Attachment>,
     pub passkey_count: usize,
     pub decrypt_failed: bool,
     search_text: String,
@@ -532,6 +556,16 @@ impl Vault {
                 last_used: str_field(h, "lastUsedDate").unwrap_or_default(),
             });
         }
+        let mut attachments = Vec::new();
+        for a in raw.get("attachments").and_then(Value::as_array).into_iter().flatten() {
+            let Some(id) = str_field(a, "id") else { continue };
+            let size = match a.get("size") {
+                Some(Value::String(s)) => s.parse().unwrap_or(0),
+                Some(v) => v.as_u64().unwrap_or(0),
+                None => 0,
+            };
+            attachments.push(Attachment { id, file_name: dec(a.get("fileName")), size });
+        }
         let passkey_count =
             section.and_then(|s| s.get("fido2Credentials")).and_then(Value::as_array).map_or(0, Vec::len);
 
@@ -558,13 +592,43 @@ impl Vault {
             uris,
             fields,
             password_history,
-            attachment_count: raw.get("attachments").and_then(Value::as_array).map_or(0, Vec::len),
+            attachments,
             passkey_count,
             decrypt_failed: failed,
             search_text: String::new(),
         };
         item.build_search_text();
         Some(item)
+    }
+
+    fn raw_cipher(&self, item_id: &str) -> Result<&Value> {
+        self.raw_ciphers.get(item_id).ok_or_else(|| Error::Protocol("This item is no longer in your vault.".into()))
+    }
+
+    pub fn attachment_key(&self, item_id: &str, attachment_id: &str) -> Result<SymmetricKey> {
+        let raw = self.raw_cipher(item_id)?;
+        let cipher_key = self.cipher_key(raw)?;
+        let attachment = raw
+            .get("attachments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|a| str_field(a, "id").as_deref() == Some(attachment_id))
+            .ok_or_else(|| Error::Protocol("This attachment no longer exists. Sync and try again.".into()))?;
+        match str_field(attachment, "key") {
+            Some(enc) => cipher_key.decrypt_key(&enc),
+            None => Ok(cipher_key),
+        }
+    }
+
+    pub fn item_key(&self, item_id: &str) -> Result<SymmetricKey> {
+        let raw = self.raw_cipher(item_id)?;
+        if raw.get("data").is_some_and(|d| !d.is_null()) {
+            return Err(Error::Crypto(
+                "this item uses a newer encryption format that VaultDesk cannot edit yet".into(),
+            ));
+        }
+        self.cipher_key(raw)
     }
 
     pub fn decrypt_detached(&self, raw: &Value) -> Option<VaultItem> {
@@ -896,6 +960,37 @@ mod tests {
         assert_eq!(cipher_key.decrypt_str(body["login"]["password"].as_str().unwrap()).unwrap(), "old-pass");
         let history = body["passwordHistory"].as_array().unwrap();
         assert_eq!(cipher_key.decrypt_str(history[0]["password"].as_str().unwrap()).unwrap(), "older-pass");
+    }
+
+    #[test]
+    fn attachments_round_trip_with_and_without_their_own_key() {
+        let key = SymmetricKey::generate();
+        let item_key = SymmetricKey::generate();
+        let mut sync = sync_fixture(&key);
+        sync["ciphers"][0]["key"] = json!(key.encrypt_bytes(&item_key.to_bytes()).unwrap());
+        for field in ["name", "login"] {
+            sync["ciphers"][0][field] = json!(null);
+        }
+        let mut vault = Vault::from_sync(key.clone(), &sync).unwrap();
+
+        let upload =
+            AttachmentUpload::encrypt(&vault.item_key("c1").unwrap(), "recovery codes.txt", b"one two three").unwrap();
+        assert_eq!(item_key.decrypt_str(&upload.file_name).unwrap(), "recovery codes.txt");
+        let legacy = item_key.encrypt_file(b"legacy file").unwrap();
+        let mut raw = vault.raw_ciphers["c1"].clone();
+        raw["attachments"] = json!([
+            { "id": "a1", "fileName": upload.file_name, "key": upload.key, "size": "13", "object": "attachment" },
+            { "id": "a2", "fileName": item_key.encrypt_str("old.pdf").unwrap(), "key": null, "size": 11 }
+        ]);
+        vault.upsert_raw_cipher(raw);
+
+        let item = vault.item("c1").unwrap();
+        let names: Vec<_> = item.attachments.iter().map(|a| (a.file_name.as_str(), a.size)).collect();
+        assert_eq!(names, [("recovery codes.txt", 13), ("old.pdf", 11)]);
+        assert_eq!(vault.attachment_key("c1", "a1").unwrap().decrypt_file(&upload.data).unwrap(), b"one two three");
+        assert_eq!(vault.attachment_key("c1", "a2").unwrap().decrypt_file(&legacy).unwrap(), b"legacy file");
+        assert!(vault.attachment_key("c1", "a3").is_err());
+        assert!(vault.attachment_key("c1", "a1").unwrap().decrypt_file(&legacy).is_err());
     }
 
     #[test]

@@ -106,6 +106,7 @@ fn finish_login(
         kdf: resp.kdf.unwrap_or(kdf),
         protected_user_key: resp.protected_user_key,
         last_sync: Some(jiff::Timestamp::now().to_string()),
+        pin: None,
     };
     store.save_account(&account)?;
     Ok(Session { api, vault, account })
@@ -119,6 +120,15 @@ pub fn unlock(store: &Store, device_id: &str, password: &str) -> Result<Session>
         Err(Error::MacMismatch | Error::Crypto(_)) => return Err(Error::WrongPassword),
         Err(e) => return Err(e),
     };
+    open_session(store, device_id, account, user_key)
+}
+
+pub fn unlock_with_key(store: &Store, device_id: &str, user_key: SymmetricKey) -> Result<Session> {
+    let account = store.load_account()?.ok_or_else(|| Error::Storage("no saved account".into()))?;
+    open_session(store, device_id, account, user_key)
+}
+
+fn open_session(store: &Store, device_id: &str, account: AccountState, user_key: SymmetricKey) -> Result<Session> {
     let api = connect(store, &account.server_url, device_id)?;
     if let Some(refresh) = store.get_secret("refresh-token")? {
         api.set_refresh_token(refresh);
