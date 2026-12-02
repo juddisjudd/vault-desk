@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::crypto::{KdfParams, derive_password_key};
 use crate::error::{Error, Result};
+use crate::importers::{self, host_of};
 use crate::json::str_field;
 use crate::vault::{
     Collection, CustomField, CustomFieldKind, Folder, ItemDraft, ItemKind, PasswordHistoryEntry, UriEntry, Vault,
@@ -35,6 +36,7 @@ pub struct ImportItem {
 }
 
 pub struct ImportBundle {
+    pub source: &'static str,
     pub folders: Vec<String>,
     pub items: Vec<ImportItem>,
     pub skipped: usize,
@@ -328,7 +330,7 @@ fn bundle_from_plain_json(root: &Value) -> ImportBundle {
             None => skipped += 1,
         }
     }
-    ImportBundle { folders, items, skipped }
+    ImportBundle { source: "Bitwarden", folders, items, skipped }
 }
 
 fn bundle_from_account_json(root: &Value, vault: &Vault) -> Result<ImportBundle> {
@@ -363,12 +365,10 @@ fn bundle_from_account_json(root: &Value, vault: &Vault) -> Result<ImportBundle>
             None => skipped += 1,
         }
     }
-    Ok(ImportBundle { folders, items, skipped })
+    Ok(ImportBundle { source: "Bitwarden", folders, items, skipped })
 }
 
-fn parse_json(content: &str, password: Option<&str>, vault: &Vault) -> Result<Parsed> {
-    let root: Value =
-        serde_json::from_str(content).map_err(|e| Error::Protocol(format!("not a valid JSON export: {e}")))?;
+fn parse_json(root: Value, password: Option<&str>, vault: &Vault) -> Result<Parsed> {
     let encrypted = root.get("encrypted").and_then(Value::as_bool).unwrap_or(false);
     if !encrypted {
         return Ok(Parsed::Ready(bundle_from_plain_json(&root)));
@@ -392,11 +392,6 @@ fn parse_json(content: &str, password: Option<&str>, vault: &Vault) -> Result<Pa
     let data = str_field(&root, "data").ok_or_else(|| Error::Protocol("the export has no data".into()))?;
     let plain: Value = serde_json::from_str(&key.decrypt_str(&data)?)?;
     Ok(Parsed::Ready(bundle_from_plain_json(&plain)))
-}
-
-fn host_of(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    rest.split(['/', '?', '#']).next().unwrap_or("").trim_start_matches("www.").to_string()
 }
 
 fn parse_csv(content: &str) -> Result<ImportBundle> {
@@ -479,15 +474,29 @@ fn parse_csv(content: &str) -> Result<ImportBundle> {
         });
         items.push(ImportItem { draft: d, folder });
     }
-    Ok(ImportBundle { folders, items, skipped })
+    Ok(ImportBundle { source: "CSV", folders, items, skipped })
 }
 
-pub fn parse(content: &str, password: Option<&str>, vault: &Vault) -> Result<Parsed> {
-    let content = content.trim_start_matches('\u{feff}');
-    if content.trim_start().starts_with('{') {
-        parse_json(content, password, vault)
-    } else {
-        parse_csv(content).map(Parsed::Ready)
+pub fn parse(content: &[u8], password: Option<&str>, vault: &Vault) -> Result<Parsed> {
+    if content.starts_with(b"PK\x03\x04") {
+        return importers::from_zip(content).map(Parsed::Ready);
+    }
+    let text = importers::decode_text(content);
+    let text = text.trim_start();
+    if text.starts_with('{') || text.starts_with('[') {
+        let root: Value =
+            serde_json::from_str(text).map_err(|e| Error::Protocol(format!("not a valid JSON export: {e}")))?;
+        return match importers::from_json(&root) {
+            Some(bundle) => bundle.map(Parsed::Ready),
+            None => parse_json(root, password, vault),
+        };
+    }
+    if text.starts_with('<') {
+        return importers::from_xml(text).map(Parsed::Ready);
+    }
+    match importers::from_csv(text) {
+        Some(bundle) => bundle.map(Parsed::Ready),
+        None => parse_csv(text).map(Parsed::Ready),
     }
 }
 
@@ -551,7 +560,7 @@ mod tests {
     fn json_roundtrip_keeps_fields_and_skips_trash() {
         let (_, v) = vault();
         let text = export(&ExportSet::personal(&v), ExportFormat::Json, None, &KdfParams::default()).unwrap();
-        let bundle = ready(parse(&text, None, &v).unwrap());
+        let bundle = ready(parse(text.as_bytes(), None, &v).unwrap());
         assert_eq!(bundle.items.len(), 3);
         assert_eq!(bundle.folders, vec!["Work".to_string()]);
         let gh = bundle.items.iter().find(|i| i.draft.name == "GitHub").unwrap();
@@ -570,9 +579,9 @@ mod tests {
         let kdf = KdfParams { kdf: KdfParams::PBKDF2, iterations: 5_000, memory: None, parallelism: None };
         let text = export(&ExportSet::personal(&v), ExportFormat::EncryptedJson, Some("file-pw"), &kdf).unwrap();
         assert!(!text.contains("pw-1"));
-        assert!(matches!(parse(&text, None, &v).unwrap(), Parsed::NeedsPassword));
-        assert!(matches!(parse(&text, Some("nope"), &v), Err(Error::WrongPassword)));
-        assert_eq!(ready(parse(&text, Some("file-pw"), &v).unwrap()).items.len(), 3);
+        assert!(matches!(parse(text.as_bytes(), None, &v).unwrap(), Parsed::NeedsPassword));
+        assert!(matches!(parse(text.as_bytes(), Some("nope"), &v), Err(Error::WrongPassword)));
+        assert_eq!(ready(parse(text.as_bytes(), Some("file-pw"), &v).unwrap()).items.len(), 3);
     }
 
     #[test]
@@ -610,7 +619,7 @@ mod tests {
     fn bitwarden_csv_roundtrip() {
         let (_, v) = vault();
         let text = export(&ExportSet::personal(&v), ExportFormat::Csv, None, &KdfParams::default()).unwrap();
-        let bundle = ready(parse(&text, None, &v).unwrap());
+        let bundle = ready(parse(text.as_bytes(), None, &v).unwrap());
         assert_eq!(bundle.items.len(), 2);
         let gh = bundle.items.iter().find(|i| i.draft.name == "GitHub").unwrap();
         assert_eq!(bundle.folders[gh.folder.unwrap()], "Work");
@@ -623,12 +632,12 @@ mod tests {
     fn browser_csv_import() {
         let (_, v) = vault();
         let chrome = "name,url,username,password,note\nExample,https://www.example.com/login,me,secret,hi\n,https://bank.test,me2,s2,\n";
-        let bundle = ready(parse(chrome, None, &v).unwrap());
+        let bundle = ready(parse(chrome.as_bytes(), None, &v).unwrap());
         assert_eq!(bundle.items.len(), 2);
         assert_eq!(bundle.items[0].draft.values["password"], "secret");
         assert_eq!(bundle.items[1].draft.name, "bank.test");
         let firefox = "url,username,password,httpRealm,formActionOrigin,guid,timeCreated,timeLastUsed,timePasswordChanged\nhttps://a.test,u,p,,,{x},1,2,3\n";
-        let bundle = ready(parse(firefox, None, &v).unwrap());
+        let bundle = ready(parse(firefox.as_bytes(), None, &v).unwrap());
         assert_eq!(bundle.items[0].draft.name, "a.test");
     }
 
@@ -636,7 +645,7 @@ mod tests {
     fn import_request_reuses_existing_folders() {
         let (key, v) = vault();
         let text = export(&ExportSet::personal(&v), ExportFormat::Json, None, &KdfParams::default()).unwrap();
-        let bundle = ready(parse(&text, None, &v).unwrap());
+        let bundle = ready(parse(text.as_bytes(), None, &v).unwrap());
         let req = build_import_request(&v, &bundle).unwrap();
         assert_eq!(req["folders"][0]["id"], "f1");
         assert_eq!(req["ciphers"].as_array().unwrap().len(), 3);
@@ -656,9 +665,9 @@ mod tests {
             "folders": cache["folders"],
             "items": cache["ciphers"],
         });
-        let bundle = ready(parse(&file.to_string(), None, &v).unwrap());
+        let bundle = ready(parse(file.to_string().as_bytes(), None, &v).unwrap());
         assert_eq!(bundle.items.len(), 3);
         let other = Vault::from_sync(SymmetricKey::generate(), &json!({ "profile": {} })).unwrap();
-        assert!(parse(&file.to_string(), None, &other).is_err());
+        assert!(parse(file.to_string().as_bytes(), None, &other).is_err());
     }
 }

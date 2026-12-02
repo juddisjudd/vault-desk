@@ -11,7 +11,7 @@ use super::{Filter, VaultView};
 use crate::assign::{AssignEvent, AssignPanel};
 use crate::item_form::{FolderChoice, FormContext};
 use crate::state;
-use crate::ui::{Ico, btn, field_icon, icon};
+use crate::ui::{Ico, btn, count, field_icon, icon};
 
 #[derive(Clone, Copy)]
 enum Bulk {
@@ -19,10 +19,6 @@ enum Bulk {
     Restore,
     DeleteForever,
     Archive(bool),
-}
-
-fn plural(n: usize) -> String {
-    if n == 1 { "1 item".into() } else { format!("{n} items") }
 }
 
 impl VaultView {
@@ -261,8 +257,8 @@ impl VaultView {
         });
         let name = folder.as_deref().and_then(|f| self.session.vault.folder_name(f)).map(String::from);
         let message = match name {
-            Some(name) => format!("Moved {} to {name}.", plural(ids.len())),
-            None => format!("Took {} out of their folders.", plural(ids.len())),
+            Some(name) => format!("Moved {} to {name}.", count(ids.len(), "item", "items")),
+            None => format!("Took {} out of their folders.", count(ids.len(), "item", "items")),
         };
         self.run_bulk(
             task,
@@ -294,13 +290,13 @@ impl VaultView {
                 }
             }
         });
-        let count = plural(ids.len());
+        let items = count(ids.len(), "item", "items");
         let message = match action {
-            Bulk::Trash => format!("Moved {count} to trash."),
-            Bulk::Restore => format!("Restored {count}."),
-            Bulk::DeleteForever => format!("Deleted {count}."),
-            Bulk::Archive(true) => format!("Archived {count}."),
-            Bulk::Archive(false) => format!("Moved {count} out of the archive."),
+            Bulk::Trash => format!("Moved {items} to trash."),
+            Bulk::Restore => format!("Restored {items}."),
+            Bulk::DeleteForever => format!("Deleted {items}."),
+            Bulk::Archive(true) => format!("Archived {items}."),
+            Bulk::Archive(false) => format!("Moved {items} out of the archive."),
         };
         self.run_bulk(
             task,
@@ -323,12 +319,12 @@ impl VaultView {
     }
 
     fn confirm_bulk_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.marked_items().iter().filter(|i| i.editable).count();
+        let n = self.marked_items().iter().filter(|i| i.editable).count();
         let view = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let view = view.clone();
             alert
-                .title(format!("Delete {} forever?", plural(count)))
+                .title(format!("Delete {} forever?", count(n, "item", "items")))
                 .description("You cannot undo this.")
                 .confirm()
                 .ok_text("Delete forever")
@@ -393,7 +389,7 @@ impl VaultView {
         if editable < total {
             body = body.child(div().text_sm().text_color(muted).child(format!(
                 "You can only view {} of these. Actions other than moving to a folder skip them.",
-                plural(total - editable)
+                count(total - editable, "item", "items")
             )));
         }
         if in_trash {
@@ -476,7 +472,12 @@ impl VaultView {
                     .gap_2()
                     .flex_none()
                     .child(
-                        div().flex_1().min_w_0().text_xl().font_semibold().child(format!("{} selected", plural(total))),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xl()
+                            .font_semibold()
+                            .child(format!("{} selected", count(total, "item", "items"))),
                     )
                     .child(
                         btn("bulk-clear")

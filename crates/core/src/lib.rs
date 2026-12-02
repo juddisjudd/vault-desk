@@ -7,6 +7,7 @@ pub mod error;
 pub mod generator;
 pub mod health;
 pub mod icons;
+mod importers;
 mod json;
 pub mod notifications;
 pub mod policy;

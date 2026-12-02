@@ -41,7 +41,7 @@ VaultDesk updates itself. When a new version is out, a dot appears on the settin
 - Shares text or a file through a Send: a link that stops working on a date you choose, after a number of opens, or when you turn it off. A Send can also need a password.
 - Generates passwords, passphrases and usernames. Usernames can be a random word, a plus-addressed email or an address at your catch-all domain.
 - Rates password strength as you type, and checks a password against known data breaches when you ask.
-- Imports and exports Bitwarden JSON and CSV files.
+- Imports from Bitwarden, 1Password, LastPass, KeePass, Dashlane, Proton Pass and other password managers. Exports Bitwarden JSON and CSV files.
 - Updates within seconds when an item changes on another device, through your server's notification service.
 - Works offline from an encrypted copy on your computer.
 
@@ -112,9 +112,32 @@ Both are in **Settings → Import & export**.
 | | Formats |
 | --- | --- |
 | Export | Encrypted JSON (password protected, the default), JSON, CSV (logins and notes only) |
-| Import | Bitwarden JSON (plain, password protected or account restricted), Bitwarden CSV, password CSVs from Chrome, Edge, Brave or Firefox |
+| Import | Bitwarden JSON (plain, password protected or account restricted), Bitwarden CSV, password CSVs from Chrome, Edge, Brave or Firefox, and the exports listed below |
 
 Export asks for your master password. **My vault** exports your personal items. Owners, admins and members whose role allows it can also export all items of an organization, with their collections. Import shows what it found before it uploads anything, then sends it all in one request.
+
+### Import from another password manager
+
+Export from the other app, then choose the file in VaultDesk. VaultDesk tells the format from the file, so you do not pick it.
+
+| From | File to choose |
+| --- | --- |
+| 1Password | The `.1pux` export (1Password 8) |
+| LastPass | The CSV export |
+| KeePass 2 | **File → Export → KeePass XML (2.x)** |
+| KeePassXC | The CSV export |
+| Dashlane | The zip of CSV files, or one CSV from it |
+| Proton Pass | The zip or JSON export without PGP encryption |
+| NordPass, RoboForm | The CSV export |
+| Enpass | The JSON export |
+| Keeper | The JSON export, or the CSV export |
+| Apple Passwords, Safari | The CSV export |
+
+- Folders, groups and tags become folders. Nested ones keep their nesting.
+- Cards, identities, secure notes and SSH keys become the matching item types where the source has them.
+- Extra fields become custom fields. Fields the source marks secret become hidden fields.
+- Items in the source's trash are skipped. Archived items are imported as normal items.
+- Attachments are not imported.
 
 ## SSH agent
 

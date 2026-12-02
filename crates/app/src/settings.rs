@@ -14,7 +14,7 @@ use vault_desk_core::store::ThemePreference;
 use vault_desk_core::transfer::ExportFormat;
 
 use crate::platform;
-use crate::ui::{Ico, btn, dialog_title, error_text, field, field_icon, icon, time_ago, vaultwarden_mark};
+use crate::ui::{Ico, btn, count, dialog_title, error_text, field, field_icon, icon, time_ago, vaultwarden_mark};
 use crate::updater::{self, UpdateStatus, Updater};
 use crate::{quick_unlock, state, theme};
 
@@ -73,7 +73,7 @@ pub enum ImportUi {
     Idle,
     Reading,
     NeedsPassword(Option<SharedString>),
-    Ready { items: usize, folders: usize, skipped: usize },
+    Ready { source: &'static str, items: usize, folders: usize, skipped: usize },
     Importing,
     Done(SharedString),
     Error(SharedString),
@@ -507,7 +507,7 @@ impl SettingsPage {
             ImportUi::Done(msg) => (msg.clone(), theme.success),
             ImportUi::Error(msg) => (msg.clone(), theme.danger),
             _ => (
-                "Bitwarden JSON or CSV, or a password CSV from Chrome, Edge or Firefox.".into(),
+                "Exports from Bitwarden, 1Password, LastPass, KeePass, Dashlane, Proton Pass and more.".into(),
                 theme.muted_foreground,
             ),
         };
@@ -546,14 +546,17 @@ impl SettingsPage {
                         )),
                     ));
             }
-            ImportUi::Ready { items, folders, skipped } => {
-                let mut summary = format!("Found {items} items");
+            ImportUi::Ready { source, items, folders, skipped } => {
+                let mut summary = format!("Found {}", count(items, "item", "items"));
                 if folders > 0 {
-                    summary.push_str(&format!(" and {folders} folders"));
+                    summary.push_str(&format!(" and {}", count(folders, "folder", "folders")));
                 }
-                summary.push('.');
+                summary.push_str(&format!(" in this {source} export."));
                 if skipped > 0 {
-                    summary.push_str(&format!(" {skipped} unsupported entries will be skipped."));
+                    summary.push_str(&format!(
+                        " {} will be skipped.",
+                        count(skipped, "unsupported entry", "unsupported entries")
+                    ));
                 }
                 body = body.child(div().text_sm().child(summary)).child(
                     h_flex()
@@ -569,7 +572,7 @@ impl SettingsPage {
                             btn("import-go")
                                 .primary()
                                 .small()
-                                .label(format!("Import {items} items"))
+                                .label(format!("Import {}", count(items, "item", "items")))
                                 .disabled(items == 0)
                                 .on_click(
                                     cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::ImportConfirm)),

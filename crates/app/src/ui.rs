@@ -150,3 +150,7 @@ pub fn error_text(message: impl Into<SharedString>, cx: &App) -> Div {
 pub fn mono_font(cx: &App) -> SharedString {
     cx.theme().mono_font_family.clone()
 }
+
+pub fn count(n: usize, one: &str, many: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+}

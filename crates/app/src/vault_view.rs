@@ -75,7 +75,7 @@ fn filter_matches(filter: &Filter, item: &VaultItem) -> bool {
 }
 
 struct PendingImport {
-    content: String,
+    content: Vec<u8>,
     bundle: Option<ImportBundle>,
 }
 
@@ -1495,7 +1495,7 @@ impl VaultView {
                 _ => return,
             };
             let _ = cx.update(|window, cx| page.update(cx, |p, cx| p.set_import_ui(ImportUi::Reading, window, cx)));
-            let content = cx.background_spawn(async move { std::fs::read_to_string(&path) }).await;
+            let content = cx.background_spawn(async move { std::fs::read(&path) }).await;
             let _ = this.update_in(cx, |this, window, cx| match content {
                 Ok(content) => this.parse_import(page, content, None, window, cx),
                 Err(e) => page.update(cx, |p, cx| {
@@ -1509,7 +1509,7 @@ impl VaultView {
     fn parse_import(
         &mut self,
         page: Entity<SettingsPage>,
-        content: String,
+        content: Vec<u8>,
         password: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1521,11 +1521,12 @@ impl VaultView {
             }
             Ok(Parsed::Ready(bundle)) => {
                 let ui = ImportUi::Ready {
+                    source: bundle.source,
                     items: bundle.items.len(),
                     folders: bundle.folders.len(),
                     skipped: bundle.skipped,
                 };
-                self.pending_import = Some(PendingImport { content: String::new(), bundle: Some(bundle) });
+                self.pending_import = Some(PendingImport { content: Vec::new(), bundle: Some(bundle) });
                 ui
             }
             Err(Error::WrongPassword) => {
@@ -1559,7 +1560,7 @@ impl VaultView {
                 let ui = match result {
                     Ok(()) => {
                         this.sync(cx);
-                        ImportUi::Done(format!("Imported {count} items.").into())
+                        ImportUi::Done(format!("Imported {}.", crate::ui::count(count, "item", "items")).into())
                     }
                     Err(e) => {
                         if this.handle_api_error(&e, window, cx) {

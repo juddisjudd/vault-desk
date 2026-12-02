@@ -207,6 +207,22 @@ pub fn describe_private_key(private_key: &str) -> Result<KeyText> {
     key_text(&key)
 }
 
+// Fixed DER header of an unencrypted Ed25519 PKCS#8 key; the 32-byte seed follows it.
+const ED25519_PKCS8_PREFIX: [u8; 16] =
+    [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+
+pub fn import_private_key(text: &str) -> Option<KeyText> {
+    if let Ok(key) = describe_private_key(text) {
+        return Some(key);
+    }
+    use base64::Engine as _;
+    let body: String = text.lines().filter(|l| !l.starts_with("-----")).map(str::trim).collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
+    let seed: [u8; 32] = der.strip_prefix(&ED25519_PKCS8_PREFIX)?.try_into().ok()?;
+    let pair = ssh_key::private::Ed25519Keypair::from_seed(&seed);
+    key_text(&PrivateKey::new(KeypairData::from(pair), "").ok()?).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +252,23 @@ mod tests {
         let signature = Signature::decode(&mut r.string().unwrap()).unwrap();
         Verifier::verify(public.key_data(), data, &signature).expect("signature verifies");
         signature.algorithm().to_string()
+    }
+
+    #[test]
+    fn imports_ed25519_pkcs8_keys() {
+        use base64::Engine as _;
+        let seed = [7u8; 32];
+        let der: Vec<u8> = ED25519_PKCS8_PREFIX.iter().chain(&seed).copied().collect();
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(der)
+        );
+        let imported = import_private_key(&pem).unwrap();
+        let expected =
+            PrivateKey::new(KeypairData::from(ssh_key::private::Ed25519Keypair::from_seed(&seed)), "").unwrap();
+        assert_eq!(imported.public_key, expected.public_key().to_openssh().unwrap());
+        assert!(imported.private_key.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+        assert!(import_private_key("not a key").is_none());
     }
 
     #[test]
