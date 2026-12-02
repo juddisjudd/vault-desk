@@ -6,13 +6,21 @@ pub struct AppState {
     pub store: Store,
     pub settings: Settings,
     pub policies: Policies,
+    pub agent_status: AgentStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentStatus {
+    Off,
+    Running,
+    Failed(SharedString),
 }
 
 impl Global for AppState {}
 
 pub fn init(store: Store, cx: &mut App) {
     let settings = store.load_settings();
-    cx.set_global(AppState { store, settings, policies: Policies::default() });
+    cx.set_global(AppState { store, settings, policies: Policies::default(), agent_status: AgentStatus::Off });
 }
 
 pub fn store(cx: &App) -> Store {
@@ -40,4 +48,14 @@ pub fn update_settings(cx: &mut App, f: impl FnOnce(&mut Settings)) {
             log::error!("saving settings failed: {e}");
         }
     });
+}
+
+pub fn agent_status(cx: &App) -> &AgentStatus {
+    &cx.global::<AppState>().agent_status
+}
+
+pub fn set_agent_status(cx: &mut App, status: AgentStatus) {
+    if cx.global::<AppState>().agent_status != status {
+        cx.update_global::<AppState, _>(|state, _| state.agent_status = status);
+    }
 }

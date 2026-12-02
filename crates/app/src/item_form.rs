@@ -7,6 +7,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use vault_desk_core::generator::{PasswordKind, generate_username};
 use vault_desk_core::health::{self, Strength};
+use vault_desk_core::ssh_agent;
 use vault_desk_core::vault::{
     Collection, CustomField, CustomFieldKind, FieldSpec, Folder, ItemDraft, ItemKind, Organization, UriEntry,
 };
@@ -105,6 +106,32 @@ pub struct ItemForm {
 
 impl EventEmitter<FormEvent> for ItemForm {}
 
+fn fill_ssh_key(draft: &mut ItemDraft) {
+    if draft.kind != ItemKind::SshKey || draft.values.get("privateKey").is_some_and(|k| !k.trim().is_empty()) {
+        return;
+    }
+    match ssh_agent::generate_ed25519() {
+        Ok(key) => complete_with(draft, key),
+        Err(e) => log::error!("generating an SSH key failed: {e}"),
+    }
+}
+
+fn complete_ssh_key(draft: &mut ItemDraft) {
+    if draft.kind != ItemKind::SshKey {
+        return;
+    }
+    if let Some(Ok(key)) = draft.values.get("privateKey").map(|k| ssh_agent::describe_private_key(k)) {
+        draft.values.insert("publicKey".into(), key.public_key);
+        draft.values.insert("keyFingerprint".into(), key.fingerprint);
+    }
+}
+
+fn complete_with(draft: &mut ItemDraft, key: ssh_agent::KeyText) {
+    draft.values.insert("privateKey".into(), key.private_key);
+    draft.values.insert("publicKey".into(), key.public_key);
+    draft.values.insert("keyFingerprint".into(), key.fingerprint);
+}
+
 impl ItemForm {
     pub fn new(
         mut draft: ItemDraft,
@@ -164,6 +191,9 @@ impl ItemForm {
             }
         }));
         name.update(cx, |s, cx| s.focus(window, cx));
+        if is_new {
+            fill_ssh_key(&mut draft);
+        }
         if context.restrict_cards && is_new && draft.kind == ItemKind::Card {
             draft.kind = ItemKind::Login;
         }
@@ -306,7 +336,8 @@ impl ItemForm {
         if self.saving {
             return;
         }
-        let draft = self.collect(cx);
+        let mut draft = self.collect(cx);
+        complete_ssh_key(&mut draft);
         if draft.name.is_empty() {
             self.error = Some("Give the item a name.".into());
             self.name.update(cx, |s, cx| s.focus(window, cx));
@@ -411,6 +442,7 @@ impl ItemForm {
         }
         let mut draft = self.collect(cx);
         draft.kind = kind;
+        fill_ssh_key(&mut draft);
         self.base.kind = kind;
         self.fields = Self::build_fields(kind, &draft, window, cx);
         self.watch_password(window, cx);

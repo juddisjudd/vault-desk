@@ -30,6 +30,7 @@ pub struct UnlockView {
     busy: bool,
     hello_busy: bool,
     error: Option<SharedString>,
+    notice: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -66,8 +67,14 @@ impl UnlockView {
             busy: false,
             hello_busy: false,
             error: None,
+            notice: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub fn set_notice(&mut self, notice: Option<SharedString>, cx: &mut Context<Self>) {
+        self.notice = notice;
+        cx.notify();
     }
 
     fn use_pin(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -236,6 +243,9 @@ impl Render for UnlockView {
                 .child(
                     v_flex()
                         .gap_3()
+                        .when_some(self.notice.clone(), |el, notice| {
+                            el.child(div().px_1().text_sm().text_color(theme.warning).child(notice))
+                        })
                         .child(secret)
                         .children(self.error.clone().map(|e| error_text(e, cx).px_1()))
                         .child(

@@ -17,6 +17,7 @@ mod quick_unlock;
 mod security_key;
 mod send_form;
 mod settings;
+mod ssh_agent;
 mod state;
 mod theme;
 mod title_bar;

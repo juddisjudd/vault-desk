@@ -12,6 +12,7 @@ pub mod policy;
 pub mod quick_unlock;
 pub mod sends;
 pub mod session;
+pub mod ssh_agent;
 pub mod sso;
 pub mod store;
 pub mod totp;

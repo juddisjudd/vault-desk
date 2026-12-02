@@ -19,6 +19,7 @@ use crate::updater::{self, UpdateStatus, Updater};
 use crate::{quick_unlock, state, theme};
 
 mod account;
+mod ssh;
 
 pub use account::{DevicesUi, PasswordUi};
 
@@ -780,6 +781,7 @@ pub enum Section {
     Connection,
     Account,
     Devices,
+    SshAgent,
     About,
 }
 
@@ -793,6 +795,7 @@ impl Section {
             Section::Security,
             Section::Appearance,
             Section::Transfer,
+            Section::SshAgent,
             Section::Connection,
             Section::Account,
             Section::Devices,
@@ -810,6 +813,7 @@ impl Section {
             Section::Connection => "Connection",
             Section::Account => "Account",
             Section::Devices => "Devices",
+            Section::SshAgent => "SSH agent",
             Section::About => "About",
         }
     }
@@ -823,6 +827,7 @@ impl Section {
             Section::Connection => Ico::Server,
             Section::Account => Ico::User,
             Section::Devices => Ico::MonitorSmartphone,
+            Section::SshAgent => Ico::KeyRound,
             Section::About => Ico::Info,
         }
     }
@@ -990,6 +995,7 @@ impl SettingsPage {
                 vec![row(self.email.clone(), Some(synced), actions, cx), self.render_password(cx)]
             }
             Section::Devices => self.render_devices(cx),
+            Section::SshAgent => self.render_ssh_agent(cx),
             Section::About => self.render_about(cx),
         }
     }

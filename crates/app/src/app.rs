@@ -15,6 +15,8 @@ use crate::unlock::UnlockView;
 use crate::vault_view::VaultView;
 use crate::{state, theme};
 
+mod agent;
+
 gpui_kit::actions!(
     vault_desk,
     [LockVault, FocusSearch, NewItem, SyncNow, CopyUsername, CopyPassword, CopyTotp, OpenGenerator]
@@ -47,6 +49,7 @@ pub struct AppView {
     show_requests: mpsc::Receiver<Option<String>>,
     system_events: mpsc::Receiver<SystemEvent>,
     window_flags: Option<(bool, bool)>,
+    agent: agent::Agent,
     _ticker: Task<()>,
     _platform_poll: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -82,7 +85,11 @@ impl AppView {
                 }
             }
         });
-        let settings_changed = cx.observe_global::<AppState>(|this, cx| this.sync_tray(cx));
+        let settings_changed = cx.observe_global::<AppState>(|this, cx| {
+            this.sync_tray(cx);
+            this.sync_agent(cx);
+        });
+        let agent = agent::Agent::new(window, cx);
 
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -109,12 +116,14 @@ impl AppView {
             show_requests,
             system_events: platform::watch_system_events(),
             window_flags: None,
+            agent,
             _ticker: ticker,
             _platform_poll: platform_poll,
             _subscriptions: vec![keystrokes, appearance, settings_changed],
         };
         view.apply_window_flags(window, cx);
         view.sync_tray(cx);
+        view.sync_agent(cx);
         if view.tray.is_none() {
             platform::show_window(window);
         }
@@ -196,6 +205,7 @@ impl AppView {
         let app = cx.entity().downgrade();
         self.last_activity = Instant::now();
         self.screen = Screen::Vault(cx.new(|cx| VaultView::new(app, session, window, cx)));
+        self.serve_waiting_agent_requests(window, cx);
         cx.notify();
     }
 
@@ -212,6 +222,7 @@ impl AppView {
         }
         window.close_all_dialogs(cx);
         window.clear_notifications(cx);
+        self.agent.forget_approvals();
         let app = cx.entity().downgrade();
         self.screen = Screen::Unlock(cx.new(|cx| UnlockView::new(app, window, cx)));
         cx.notify();
@@ -221,6 +232,8 @@ impl AppView {
         window.close_all_dialogs(cx);
         let app = cx.entity().downgrade();
         self.screen = Screen::Login(cx.new(|cx| LoginView::new(app, message, window, cx)));
+        self.agent.forget_approvals();
+        self.serve_waiting_agent_requests(window, cx);
         cx.notify();
     }
 

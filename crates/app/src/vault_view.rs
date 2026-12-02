@@ -212,6 +212,10 @@ fn group_thousands(n: u64) -> String {
 }
 
 impl VaultView {
+    pub fn vault(&self) -> &vault_desk_core::vault::Vault {
+        &self.session.vault
+    }
+
     pub fn new(app: WeakEntity<AppView>, session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let search_sub = cx.subscribe_in(&search, window, |this: &mut Self, input, ev: &InputEvent, _, cx| match ev {

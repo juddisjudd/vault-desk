@@ -34,6 +34,7 @@ VaultDesk updates itself. When a new version is out, a dot appears on the settin
 - Selects several items with Ctrl+click or Shift+click, then moves, archives, trashes, restores or deletes them together.
 - Follows your organization's policies. See [Organization policies](#organization-policies).
 - Changes your master password, and lists the devices logged in to your account (**Settings → Account** and **Settings → Devices**).
+- Works as your SSH agent, so ssh and Git can use the SSH keys in your vault. New SSH key items get a new Ed25519 key. See [SSH agent](#ssh-agent).
 - Shows live verification codes (TOTP) and keeps password history.
 - Attaches files to items. Files are encrypted on your computer before they upload, up to 500 MB each.
 - Shares text or a file through a Send: a link that stops working on a date you choose, after a number of opens, or when you turn it off. A Send can also need a password.
@@ -113,6 +114,19 @@ Both are in **Settings → Import & export**.
 | Import | Bitwarden JSON (plain, password protected or account restricted), Bitwarden CSV, password CSVs from Chrome, Edge, Brave or Firefox |
 
 Export asks for your master password. **My vault** exports your personal items. Owners, admins and members whose role allows it can also export all items of an organization, with their collections. Import shows what it found before it uploads anything, then sends it all in one request.
+
+## SSH agent
+
+VaultDesk can answer ssh and Git when they need an SSH key. The private keys stay in VaultDesk.
+
+1. Open **Settings → SSH agent** and turn on **Use VaultDesk as your SSH agent**.
+2. If Windows' own agent is running, VaultDesk says so. Open **Services**, stop **OpenSSH Authentication Agent** and set it to **Disabled**. Then turn the setting off and on again.
+3. For Git for Windows, run this once: `git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe`. Git's own ssh does not use the Windows agent.
+4. Run `ssh-add -l`. It lists the SSH keys in your vault.
+
+When an app asks to use a key, VaultDesk shows which app, which key and what for: logging in to a server as a user, or signing a Git commit. Choose how often it asks: every time, once per key until VaultDesk locks, or never. Items that ask for your master password always ask.
+
+If VaultDesk is locked, it opens and waits up to 2 minutes for you to unlock. Items in the trash or the archive are not offered. VaultDesk uses OpenSSH keys without a passphrase, in Ed25519, RSA or ECDSA. It does not make SHA-1 RSA signatures.
 
 ## Change your master password
 

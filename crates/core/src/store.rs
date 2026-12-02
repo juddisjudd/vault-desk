@@ -23,6 +23,14 @@ pub enum ThemePreference {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SshPrompt {
+    #[default]
+    Always,
+    UntilLocked,
+    Never,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -46,6 +54,8 @@ pub struct Settings {
     pub minimize_on_copy: bool,
     pub show_icons: bool,
     pub check_for_updates: bool,
+    pub ssh_agent: bool,
+    pub ssh_prompt: SshPrompt,
 }
 
 impl Default for Settings {
@@ -71,6 +81,8 @@ impl Default for Settings {
             minimize_on_copy: false,
             show_icons: true,
             check_for_updates: true,
+            ssh_agent: false,
+            ssh_prompt: SshPrompt::default(),
         }
     }
 }
