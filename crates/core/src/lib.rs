@@ -1,5 +1,6 @@
 pub mod api;
 pub mod auth_request;
+pub mod autotype;
 pub mod crypto;
 pub mod devices;
 pub mod error;

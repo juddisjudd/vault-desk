@@ -12,7 +12,7 @@ use vault_desk_core::store::SshPrompt;
 use super::{AppView, Screen};
 use crate::platform;
 use crate::ssh_agent::{AgentRequest, Ask, Server, pipe_name, start};
-use crate::state::{self, AgentStatus};
+use crate::state::{self, ServiceStatus};
 
 const UNLOCK_NOTICE: &str = "An app wants to use your SSH keys. Unlock VaultDesk to continue.";
 
@@ -66,12 +66,12 @@ impl AppView {
             match start(&pipe_name(), self.agent.requests.clone()) {
                 Ok(server) => {
                     self.agent.server = Some(server);
-                    AgentStatus::Running
+                    ServiceStatus::Running
                 }
-                Err(e) => AgentStatus::Failed(e.into()),
+                Err(e) => ServiceStatus::Failed(e.into()),
             }
         } else {
-            AgentStatus::Off
+            ServiceStatus::Off
         };
         state::set_agent_status(cx, status);
     }

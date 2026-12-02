@@ -35,6 +35,7 @@ VaultDesk updates itself. When a new version is out, a dot appears on the settin
 - Follows your organization's policies. See [Organization policies](#organization-policies).
 - Changes your master password, and lists the devices logged in to your account (**Settings → Account** and **Settings → Devices**).
 - Works as your SSH agent, so ssh and Git can use the SSH keys in your vault. New SSH key items get a new Ed25519 key. See [SSH agent](#ssh-agent).
+- Types a login into any app with a shortcut (Autotype). See [Autotype](#autotype).
 - Shows live verification codes (TOTP) and keeps password history.
 - Attaches files to items. Files are encrypted on your computer before they upload, up to 500 MB each.
 - Shares text or a file through a Send: a link that stops working on a date you choose, after a number of opens, or when you turn it off. A Send can also need a password.
@@ -127,6 +128,21 @@ VaultDesk can answer ssh and Git when they need an SSH key. The private keys sta
 When an app asks to use a key, VaultDesk shows which app, which key and what for: logging in to a server as a user, or signing a Git commit. Choose how often it asks: every time, once per key until VaultDesk locks, or never. Items that ask for your master password always ask.
 
 If VaultDesk is locked, it opens and waits up to 2 minutes for you to unlock. Items in the trash or the archive are not offered. VaultDesk uses OpenSSH keys without a passphrase, in Ed25519, RSA or ECDSA. It does not make SHA-1 RSA signatures.
+
+## Autotype
+
+Autotype types a username and password into the app in front, such as a game launcher or a remote desktop login.
+
+1. Open **Settings → Autotype** and turn on **Type logins with a shortcut**.
+2. Click the username field in the other app.
+3. Press **Ctrl+Shift+B**. VaultDesk types the username, then Tab, then the password.
+
+VaultDesk picks the login whose name or website appears in the window title. For example, a login named "Steam" matches a window called "Steam Sign In". If no login or several logins match, VaultDesk asks which one to type.
+
+- You can pick **Ctrl+Alt+A** or **Ctrl+Shift+Y** instead, and have VaultDesk press Enter at the end.
+- If VaultDesk is locked, it opens so you can unlock. Then press the shortcut again.
+- VaultDesk stops typing if another window comes to the front.
+- Items that ask for your master password, and items in the trash or the archive, are never typed.
 
 ## Change your master password
 

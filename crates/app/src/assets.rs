@@ -17,6 +17,7 @@ gpui_kit::assets::icon_assets!(
         FolderInput,
         Globe,
         IdCard,
+        Keyboard,
         KeyRound,
         Laptop,
         Link,

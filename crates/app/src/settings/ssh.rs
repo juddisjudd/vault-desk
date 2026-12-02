@@ -7,7 +7,7 @@ use gpui_kit::*;
 use vault_desk_core::store::SshPrompt;
 
 use super::{SettingsPage, row, segmented};
-use crate::state::{self, AgentStatus};
+use crate::state::{self, ServiceStatus};
 use crate::ui::{Ico, btn, icon};
 
 const PROMPT_CHOICES: [(SshPrompt, &str); 3] =
@@ -22,9 +22,9 @@ impl SettingsPage {
             state::update_settings(cx, |s| s.ssh_agent = v)
         });
         let detail: SharedString = match &status {
-            AgentStatus::Failed(e) => e.clone(),
-            AgentStatus::Running => "Running. ssh and Git can use the SSH keys in your vault.".into(),
-            AgentStatus::Off => {
+            ServiceStatus::Failed(e) => e.clone(),
+            ServiceStatus::Running => "Running. ssh and Git can use the SSH keys in your vault.".into(),
+            ServiceStatus::Off => {
                 "Lets ssh and Git use the SSH keys in your vault. The keys never leave VaultDesk.".into()
             }
         };

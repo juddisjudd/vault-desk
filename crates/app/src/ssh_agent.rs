@@ -45,10 +45,7 @@ mod imp {
         ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
-    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use super::{AgentRequest, Ask};
 
@@ -188,25 +185,11 @@ mod imp {
     }
 
     fn client_name(pipe: &File) -> String {
-        unsafe {
-            let mut pid = 0u32;
-            if GetNamedPipeClientProcessId(pipe.as_raw_handle() as _, &mut pid) == 0 {
-                return String::new();
-            }
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if process.is_null() {
-                return String::new();
-            }
-            let mut buf = [0u16; 1024];
-            let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0;
-            CloseHandle(process);
-            if !ok {
-                return String::new();
-            }
-            let path = String::from_utf16_lossy(&buf[..len as usize]);
-            path.rsplit(['\\', '/']).next().unwrap_or_default().to_string()
+        let mut pid = 0u32;
+        if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle() as _, &mut pid) } == 0 {
+            return String::new();
         }
+        crate::platform::process_name(pid)
     }
 
     fn ask(requests: &async_channel::Sender<AgentRequest>, ask: Ask, client: &str) -> Vec<u8> {

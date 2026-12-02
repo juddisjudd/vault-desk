@@ -19,6 +19,7 @@ use crate::updater::{self, UpdateStatus, Updater};
 use crate::{quick_unlock, state, theme};
 
 mod account;
+mod autotype;
 mod ssh;
 
 pub use account::{DevicesUi, PasswordUi};
@@ -782,6 +783,7 @@ pub enum Section {
     Account,
     Devices,
     SshAgent,
+    Autotype,
     About,
 }
 
@@ -796,6 +798,7 @@ impl Section {
             Section::Appearance,
             Section::Transfer,
             Section::SshAgent,
+            Section::Autotype,
             Section::Connection,
             Section::Account,
             Section::Devices,
@@ -814,6 +817,7 @@ impl Section {
             Section::Account => "Account",
             Section::Devices => "Devices",
             Section::SshAgent => "SSH agent",
+            Section::Autotype => "Autotype",
             Section::About => "About",
         }
     }
@@ -828,6 +832,7 @@ impl Section {
             Section::Account => Ico::User,
             Section::Devices => Ico::MonitorSmartphone,
             Section::SshAgent => Ico::KeyRound,
+            Section::Autotype => Ico::Keyboard,
             Section::About => Ico::Info,
         }
     }
@@ -996,6 +1001,7 @@ impl SettingsPage {
             }
             Section::Devices => self.render_devices(cx),
             Section::SshAgent => self.render_ssh_agent(cx),
+            Section::Autotype => self.render_autotype(cx),
             Section::About => self.render_about(cx),
         }
     }

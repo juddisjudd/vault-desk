@@ -31,6 +31,24 @@ pub enum SshPrompt {
     Never,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutotypeShortcut {
+    #[default]
+    CtrlShiftB,
+    CtrlAltA,
+    CtrlShiftY,
+}
+
+impl AutotypeShortcut {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CtrlShiftB => "Ctrl+Shift+B",
+            Self::CtrlAltA => "Ctrl+Alt+A",
+            Self::CtrlShiftY => "Ctrl+Shift+Y",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -56,6 +74,9 @@ pub struct Settings {
     pub check_for_updates: bool,
     pub ssh_agent: bool,
     pub ssh_prompt: SshPrompt,
+    pub autotype: bool,
+    pub autotype_shortcut: AutotypeShortcut,
+    pub autotype_enter: bool,
 }
 
 impl Default for Settings {
@@ -83,6 +104,9 @@ impl Default for Settings {
             check_for_updates: true,
             ssh_agent: false,
             ssh_prompt: SshPrompt::default(),
+            autotype: false,
+            autotype_shortcut: AutotypeShortcut::default(),
+            autotype_enter: false,
         }
     }
 }

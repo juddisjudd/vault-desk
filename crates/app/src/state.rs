@@ -6,11 +6,12 @@ pub struct AppState {
     pub store: Store,
     pub settings: Settings,
     pub policies: Policies,
-    pub agent_status: AgentStatus,
+    pub agent_status: ServiceStatus,
+    pub autotype_status: ServiceStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AgentStatus {
+pub enum ServiceStatus {
     Off,
     Running,
     Failed(SharedString),
@@ -20,7 +21,13 @@ impl Global for AppState {}
 
 pub fn init(store: Store, cx: &mut App) {
     let settings = store.load_settings();
-    cx.set_global(AppState { store, settings, policies: Policies::default(), agent_status: AgentStatus::Off });
+    cx.set_global(AppState {
+        store,
+        settings,
+        policies: Policies::default(),
+        agent_status: ServiceStatus::Off,
+        autotype_status: ServiceStatus::Off,
+    });
 }
 
 pub fn store(cx: &App) -> Store {
@@ -50,12 +57,22 @@ pub fn update_settings(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     });
 }
 
-pub fn agent_status(cx: &App) -> &AgentStatus {
+pub fn agent_status(cx: &App) -> &ServiceStatus {
     &cx.global::<AppState>().agent_status
 }
 
-pub fn set_agent_status(cx: &mut App, status: AgentStatus) {
+pub fn set_agent_status(cx: &mut App, status: ServiceStatus) {
     if cx.global::<AppState>().agent_status != status {
         cx.update_global::<AppState, _>(|state, _| state.agent_status = status);
+    }
+}
+
+pub fn autotype_status(cx: &App) -> &ServiceStatus {
+    &cx.global::<AppState>().autotype_status
+}
+
+pub fn set_autotype_status(cx: &mut App, status: ServiceStatus) {
+    if cx.global::<AppState>().autotype_status != status {
+        cx.update_global::<AppState, _>(|state, _| state.autotype_status = status);
     }
 }

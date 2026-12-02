@@ -16,6 +16,7 @@ use crate::vault_view::VaultView;
 use crate::{state, theme};
 
 mod agent;
+mod autotype;
 
 gpui_kit::actions!(
     vault_desk,
@@ -50,6 +51,7 @@ pub struct AppView {
     system_events: mpsc::Receiver<SystemEvent>,
     window_flags: Option<(bool, bool)>,
     agent: agent::Agent,
+    autotype: autotype::Autotype,
     _ticker: Task<()>,
     _platform_poll: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -88,8 +90,10 @@ impl AppView {
         let settings_changed = cx.observe_global::<AppState>(|this, cx| {
             this.sync_tray(cx);
             this.sync_agent(cx);
+            this.sync_autotype(cx);
         });
         let agent = agent::Agent::new(window, cx);
+        let autotype = autotype::Autotype::new(window, cx);
 
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -117,6 +121,7 @@ impl AppView {
             system_events: platform::watch_system_events(),
             window_flags: None,
             agent,
+            autotype,
             _ticker: ticker,
             _platform_poll: platform_poll,
             _subscriptions: vec![keystrokes, appearance, settings_changed],
@@ -124,6 +129,7 @@ impl AppView {
         view.apply_window_flags(window, cx);
         view.sync_tray(cx);
         view.sync_agent(cx);
+        view.sync_autotype(cx);
         if view.tray.is_none() {
             platform::show_window(window);
         }

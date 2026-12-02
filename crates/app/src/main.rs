@@ -3,6 +3,7 @@
 mod app;
 mod assets;
 mod assign;
+mod autotype;
 mod clipboard;
 #[cfg(debug_assertions)]
 mod demo;
