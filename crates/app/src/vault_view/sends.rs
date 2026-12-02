@@ -11,7 +11,7 @@ use vault_desk_core::sends::{SendDraft, SendItem, SendKind, SendStatus};
 
 use super::{MAX_ATTACHMENT, ROW_H, VaultView, masked};
 use crate::send_form::{SendForm, SendFormEvent};
-use crate::ui::{Ico, btn, copy_value, field, field_icon, format_date, format_size, icon, mono_font};
+use crate::ui::{Ico, btn, copy_value, field, field_icon, format_date, format_size, icon, mono_font, selectable};
 
 const TEXT_KEY: &str = "send-text";
 
@@ -241,16 +241,11 @@ impl VaultView {
                 let (status, warn) = status_line(send, now);
                 let id = send.id.clone();
                 div().w_full().px_2().child(
-                    h_flex()
-                        .id(SharedString::from(format!("send-row-{}", send.id)))
+                    selectable(h_flex().id(SharedString::from(format!("send-row-{}", send.id))), active, cx)
                         .w_full()
                         .h(px(ROW_H))
                         .px_2()
                         .gap_3()
-                        .rounded(theme.radius)
-                        .cursor_pointer()
-                        .when(active, |el| el.bg(theme.list_active))
-                        .when(!active, |el| el.hover(|s| s.bg(theme.list_hover)))
                         .child(
                             div()
                                 .size(px(32.))
@@ -306,9 +301,14 @@ impl VaultView {
                     .px_3()
                     .h(px(60.))
                     .gap_2()
-                    .child(div().flex_1().child(
-                        field(&self.search).aria_label("Search").prefix(field_icon(Ico::Search, cx)).cleanable(true),
-                    ))
+                    .child(
+                        div().flex_1().child(
+                            field(&self.search, cx)
+                                .aria_label("Search")
+                                .prefix(field_icon(Ico::Search, cx))
+                                .cleanable(true),
+                        ),
+                    )
                     .child(
                         btn("new-send")
                             .primary()

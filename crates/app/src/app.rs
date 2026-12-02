@@ -61,7 +61,7 @@ pub struct AppView {
 
 impl AppView {
     pub fn new(show_requests: mpsc::Receiver<Option<String>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        theme::apply(state::settings(cx).theme, Some(window), cx);
+        theme::apply(Some(window), cx);
 
         let weak = cx.entity().downgrade();
         let keystrokes = cx.intercept_keystrokes(move |_, _, cx| {
@@ -69,7 +69,7 @@ impl AppView {
         });
         let appearance = cx.observe_window_appearance(window, |_, window, cx| {
             if state::settings(cx).theme == ThemePreference::System {
-                theme::apply(ThemePreference::System, Some(window), cx);
+                theme::apply(Some(window), cx);
             }
         });
         let ticker = cx.spawn_in(window, async move |this, cx| {

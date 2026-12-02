@@ -181,7 +181,7 @@ impl SettingsPage {
             .gap_3()
             .child(header)
             .child(
-                field(&self.password.current)
+                field(&self.password.current, cx)
                     .aria_label("Current master password")
                     .prefix(field_icon(Ico::Lock, cx))
                     .mask_toggle(),
@@ -189,11 +189,11 @@ impl SettingsPage {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(field(&self.password.new).aria_label("New master password").mask_toggle())
+                    .child(field(&self.password.new, cx).aria_label("New master password").mask_toggle())
                     .child(strength_meter(strength, cx)),
             )
-            .child(field(&self.password.confirm).aria_label("Confirm new master password").mask_toggle())
-            .child(field(&self.password.hint).aria_label("Master password hint"))
+            .child(field(&self.password.confirm, cx).aria_label("Confirm new master password").mask_toggle())
+            .child(field(&self.password.hint, cx).aria_label("Master password hint"))
             .when(!requirements.is_empty(), |el| {
                 el.child(
                     div()

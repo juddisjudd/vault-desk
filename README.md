@@ -45,6 +45,7 @@ VaultDesk updates itself. When a new version is out, a dot appears on the settin
 - Updates within seconds when an item changes on another device, through your server's notification service.
 - Works offline from an encrypted copy on your computer.
 - Keeps up to 5 accounts, on one server or several, and switches between them. See [Other ways to log in](#other-ways-to-log-in).
+- Comes in 21 color themes, each in light and dark mode (**Settings → Appearance**).
 
 Your vault is encrypted and decrypted on your computer, with the same protocol as the official Bitwarden apps.
 

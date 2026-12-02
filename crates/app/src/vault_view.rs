@@ -36,8 +36,8 @@ use crate::send_form::SendForm;
 use crate::settings::{ExportUi, ImportUi, SettingsEvent, SettingsPage};
 use crate::state;
 use crate::ui::{
-    Ico, btn, copy_value, dialog_title, error_text, field, field_icon, format_date, format_size, icon, mono_font,
-    time_ago,
+    Ico, btn, copy_value, dialog_title, error_text, field, field_icon, format_date, format_size, icon, keycap,
+    mono_font, selectable, time_ago,
 };
 
 mod account;
@@ -85,21 +85,33 @@ struct PendingImport {
 
 struct Nav {
     id: SharedString,
-    ico: Ico,
+    lead: Lead,
     label: SharedString,
     count: usize,
     filter: Filter,
 }
 
+enum Lead {
+    Icon(Ico),
+    Dot(Hsla),
+    Ring,
+}
+
+impl From<Ico> for Lead {
+    fn from(ico: Ico) -> Self {
+        Lead::Icon(ico)
+    }
+}
+
 impl Nav {
     fn new(
         id: impl Into<SharedString>,
-        ico: Ico,
+        lead: impl Into<Lead>,
         label: impl Into<SharedString>,
         count: usize,
         filter: Filter,
     ) -> Self {
-        Self { id: id.into(), ico, label: label.into(), count, filter }
+        Self { id: id.into(), lead: lead.into(), label: label.into(), count, filter }
     }
 }
 
@@ -1141,7 +1153,7 @@ impl VaultView {
                 .title(dialog_title(title))
                 .w(px(400.))
                 .child(
-                    v_flex().gap_4().child(field(&input).aria_label("Folder name")).child(
+                    v_flex().gap_4().child(field(&input, cx).aria_label("Folder name")).child(
                         h_flex()
                             .gap_2()
                             .children(delete)
@@ -1612,7 +1624,7 @@ impl VaultView {
         input.update(cx, |s, cx| s.focus(window, cx));
         let view = cx.entity().downgrade();
         let item_id = item_id.to_string();
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
             let view = view.clone();
             let input_for_verify = input.clone();
             let item_id = item_id.clone();
@@ -1625,7 +1637,7 @@ impl VaultView {
             });
             let verify_click = verify.clone();
             dialog.close_button(false).title(dialog_title("Confirm master password")).w(px(400.)).child(
-                v_flex().gap_4().child(field(&input).mask_toggle()).child(
+                v_flex().gap_4().child(field(&input, cx).mask_toggle()).child(
                     h_flex()
                         .justify_end()
                         .gap_2()
@@ -1695,29 +1707,41 @@ impl VaultView {
 
     // MARK: sidebar
 
+    fn folder_color(&self, id: &str, cx: &App) -> Option<Hsla> {
+        let dots = crate::theme::dots(cx);
+        let i = self.session.vault.folders.iter().position(|f| f.id == id)?;
+        Some(dots[i % dots.len()])
+    }
+
     fn nav_row(&self, nav: Nav, trailing: Option<AnyElement>, cx: &mut Context<Self>) -> impl IntoElement {
-        let Nav { id, ico, label, count, filter } = nav;
+        let Nav { id, lead, label, count, filter } = nav;
         let theme = cx.theme();
         let active = self.filter == filter;
         let has_trailing = trailing.is_some();
-        h_flex()
-            .id(id.clone())
+        let lead_color = if active { theme.primary } else { theme.muted_foreground };
+        let marker = || div().size(px(15.)).flex().flex_none().items_center().justify_center();
+        let lead: AnyElement = match lead {
+            Lead::Icon(ico) => icon(ico).size(px(15.)).text_color(lead_color).into_any_element(),
+            Lead::Dot(color) => marker().child(div().size(px(8.)).rounded_full().bg(color)).into_any_element(),
+            Lead::Ring => marker()
+                .child(div().size(px(8.)).rounded_full().border_1().border_color(theme.muted_foreground))
+                .into_any_element(),
+        };
+        selectable(h_flex().id(id.clone()), active, cx)
             .group(id.clone())
             .relative()
             .h(px(30.))
             .px_2()
             .gap_2()
-            .rounded(theme.radius)
-            .cursor_pointer()
             .text_sm()
-            .when(active, |el| el.bg(theme.sidebar_accent).text_color(theme.sidebar_accent_foreground))
-            .when(!active, |el| el.text_color(theme.muted_foreground).hover(|s| s.bg(theme.list_hover)))
-            .child(icon(ico).size(px(15.)).text_color(if active { theme.primary } else { theme.muted_foreground }))
-            .child(div().flex_1().truncate().when(active, |d| d.text_color(theme.foreground)).child(label))
+            .when(!active, |el| el.text_color(theme.muted_foreground))
+            .child(lead)
+            .child(div().flex_1().truncate().child(label))
             .when(count > 0, |el| {
                 el.child(
                     div()
                         .text_xs()
+                        .font_family(theme.mono_font_family.clone())
                         .text_color(theme.muted_foreground)
                         .when(has_trailing, |d| d.group_hover(id.clone(), |s| s.opacity(0.)))
                         .child(count.to_string()),
@@ -1728,7 +1752,7 @@ impl VaultView {
                     div()
                         .absolute()
                         .right(px(2.))
-                        .top(px(3.))
+                        .top(px(2.))
                         .opacity(0.)
                         .group_hover(id.clone(), |s| s.opacity(1.))
                         .child(trailing),
@@ -1773,8 +1797,22 @@ impl VaultView {
             let id = format!("nav-kind-{}", kind.code());
             nav = nav.child(self.nav_row(Nav::new(id, kind_icon(kind), kind.plural(), n(&f), f), None, cx));
         }
-        nav = nav.child(gap());
-        for folder in &folders {
+        let (dots, muted, mono) = {
+            let theme = cx.theme();
+            let dots = crate::theme::dots(cx);
+            (dots, theme.muted_foreground, theme.mono_font_family.clone())
+        };
+        let section = move |title: &'static str| {
+            h_flex().h(px(26.)).mt_3().px_2().text_xs().font_family(mono.clone()).text_color(muted).child(title)
+        };
+        let new_folder = btn("new-folder")
+            .ghost()
+            .xsmall()
+            .icon(icon(Ico::Plus))
+            .tooltip("New folder")
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_folder_dialog(None, window, cx)));
+        nav = nav.child(section("Folders").justify_between().child(new_folder));
+        for (i, folder) in folders.iter().enumerate() {
             let f = Filter::Folder(Some(folder.id.clone()));
             let (fid, fname) = (folder.id.clone(), folder.name.clone());
             let edit = btn(SharedString::from(format!("edit-folder-{}", folder.id)))
@@ -1787,34 +1825,19 @@ impl VaultView {
                 }))
                 .into_any_element();
             let id = format!("nav-folder-{}", folder.id);
-            nav = nav.child(self.nav_row(Nav::new(id, Ico::Folder, folder.name.clone(), n(&f), f), Some(edit), cx));
+            let lead = Lead::Dot(dots[i % dots.len()]);
+            nav = nav.child(self.nav_row(Nav::new(id, lead, folder.name.clone(), n(&f), f), Some(edit), cx));
         }
         if unfiled > 0 && !folders.is_empty() {
             nav = nav.child(self.nav_row(
-                Nav::new("nav-nofolder", Ico::FolderOpen, "No folder", unfiled, Filter::Folder(None)),
+                Nav::new("nav-nofolder", Lead::Ring, "No folder", unfiled, Filter::Folder(None)),
                 None,
                 cx,
             ));
         }
-        let theme = cx.theme();
-        nav = nav.child(
-            h_flex()
-                .id("new-folder")
-                .h(px(30.))
-                .px_2()
-                .gap_2()
-                .rounded(theme.radius)
-                .cursor_pointer()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .hover(|s| s.bg(theme.list_hover).text_color(theme.foreground))
-                .child(icon(Ico::Plus).size(px(15.)))
-                .child("New folder")
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_folder_dialog(None, window, cx))),
-        );
         if !collections.is_empty() {
-            nav = nav.child(gap());
-            for col in &collections {
+            nav = nav.child(section("Collections"));
+            for (i, col) in collections.iter().enumerate() {
                 let f = Filter::Collection(col.id.clone());
                 let label = if orgs.len() > 1 {
                     let org = orgs.iter().find(|o| o.id == col.org_id).map_or("", |o| o.name.as_str());
@@ -1823,7 +1846,7 @@ impl VaultView {
                     col.name.clone()
                 };
                 let id = format!("nav-col-{}", col.id);
-                nav = nav.child(self.nav_row(Nav::new(id, Ico::Inbox, label, n(&f), f), None, cx));
+                nav = nav.child(self.nav_row(Nav::new(id, Lead::Dot(dots[i % dots.len()]), label, n(&f), f), None, cx));
             }
         }
         nav = nav.child(gap());
@@ -1876,24 +1899,29 @@ impl VaultView {
             .border_r_1()
             .border_color(theme.sidebar_border)
             .child(
-                h_flex().px_2().h(px(60.)).child(accounts::switcher(
-                    btn("account-switcher")
-                        .ghost()
-                        .w(px(SIDEBAR_W - 16.))
-                        .tooltip(accounts::host(&self.session.account.server_url))
-                        .child(
-                            accounts::trigger_label(self.session.account.email.clone(), cx)
-                                .text_sm()
-                                .text_color(theme.muted_foreground),
-                        ),
-                    self.app.clone(),
-                )),
+                h_flex().px_2().h(px(60.)).flex_none().border_b_1().border_color(theme.sidebar_border).child(
+                    accounts::switcher(
+                        btn("account-switcher")
+                            .ghost()
+                            .w(px(SIDEBAR_W - 16.))
+                            .tooltip(accounts::host(&self.session.account.server_url))
+                            .child(
+                                accounts::trigger_label(self.session.account.email.clone(), cx)
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground),
+                            ),
+                        self.app.clone(),
+                    ),
+                ),
             )
-            .child(div().id("sidebar-scroll").flex_1().overflow_y_scroll().px_2().pb_2().child(nav))
+            .child(div().id("sidebar-scroll").flex_1().overflow_y_scroll().px_2().py_2().child(nav))
             .child(
                 h_flex()
                     .px_2()
                     .h(px(48.))
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(theme.sidebar_border)
                     .gap_1()
                     .child(
                         div()
@@ -2015,9 +2043,15 @@ impl VaultView {
                     .px_3()
                     .h(px(60.))
                     .gap_2()
-                    .child(div().flex_1().child(
-                        field(&self.search).aria_label("Search").prefix(field_icon(Ico::Search, cx)).cleanable(true),
-                    ))
+                    .child(
+                        div().flex_1().child(
+                            field(&self.search, cx)
+                                .aria_label("Search")
+                                .prefix(field_icon(Ico::Search, cx))
+                                .when(self.query.is_empty(), |f| f.suffix(keycap("Ctrl F", cx)))
+                                .cleanable(true),
+                        ),
+                    )
                     .child(
                         btn("new").primary().icon(icon(Ico::Plus)).tooltip("New item (Ctrl+N)").on_click(
                             cx.listener(|this, _: &ClickEvent, window, cx| this.new_item(&NewItem, window, cx)),
@@ -2052,16 +2086,11 @@ impl VaultView {
                         .w_full()
                         .px_2()
                         .child(
-                            h_flex()
-                                .id(SharedString::from(format!("row-{}", item.id)))
+                            selectable(h_flex().id(SharedString::from(format!("row-{}", item.id))), active, cx)
                                 .w_full()
                                 .h(px(ROW_H))
                                 .px_2()
                                 .gap_3()
-                                .rounded(theme.radius)
-                                .cursor_pointer()
-                                .when(active, |el| el.bg(theme.list_active))
-                                .when(!active, |el| el.hover(|s| s.bg(theme.list_hover)))
                                 .child(
                                     div()
                                         .size(px(32.))
@@ -2225,9 +2254,9 @@ impl VaultView {
             return None;
         }
         let theme = cx.theme();
-        let mut el = v_flex().rounded(theme.radius_lg).bg(theme.popover);
+        let mut el = v_flex().rounded(theme.radius_lg).bg(theme.popover).border_1().border_color(theme.border);
         for (i, child) in children.into_iter().enumerate() {
-            el = el.child(div().when(i > 0, |d| d.border_t_1().border_color(theme.background)).child(child));
+            el = el.child(div().when(i > 0, |d| d.border_t_1().border_color(theme.border)).child(child));
         }
         Some(el.into_any_element())
     }
@@ -2478,6 +2507,10 @@ impl VaultView {
             meta.push(format!("Archived {}", format_date(date)));
         }
 
+        let folder_dot = match (&item.org_id, &item.folder_id) {
+            (None, Some(folder)) => self.folder_color(folder, cx),
+            _ => None,
+        };
         let location: Option<String> = match (&item.org_id, &item.folder_id) {
             (Some(org), _) => self.session.vault.org_name(org).map(String::from),
             (None, Some(folder)) => self.session.vault.folder_name(folder).map(String::from),
@@ -2642,7 +2675,16 @@ impl VaultView {
                                     }),
                             )
                             .when_some(location, |el, loc| {
-                                el.child(div().text_xs().text_color(theme.muted_foreground).child(loc))
+                                el.child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .when_some(folder_dot, |row, color| {
+                                            row.child(div().size(px(6.)).rounded_full().bg(color))
+                                        })
+                                        .child(loc),
+                                )
                             }),
                     )
                     .child(actions),

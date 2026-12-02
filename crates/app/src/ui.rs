@@ -5,6 +5,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme, Icon, WindowExt};
 use gpui_kit::component::{Sizable, h_flex};
+use gpui_kit::prelude::*;
 use gpui_kit::*;
 use vault_desk_core::health::Strength;
 
@@ -20,6 +21,30 @@ pub fn btn(id: impl Into<ElementId>) -> Button {
     Button::new(id).cursor_pointer()
 }
 
+pub fn selectable(row: Stateful<Div>, active: bool, cx: &App) -> Stateful<Div> {
+    let theme = cx.theme();
+    let (fill, hover, edge) = (theme.list_active, theme.list_hover, theme.list_active_border);
+    row.rounded(theme.radius)
+        .border_1()
+        .cursor_pointer()
+        .when(active, |el| el.bg(fill).border_color(edge).text_color(theme.foreground))
+        .when(!active, |el| el.border_color(transparent_black()).hover(|s| s.bg(hover)))
+}
+
+pub fn keycap(keys: &'static str, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .px_1()
+        .flex_none()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(theme.border)
+        .text_xs()
+        .font_family(theme.mono_font_family.clone())
+        .text_color(theme.muted_foreground)
+        .child(keys)
+}
+
 pub fn dialog_title(title: impl Into<SharedString>) -> impl IntoElement {
     h_flex().w_full().justify_between().items_center().child(title.into()).child(
         btn("dialog-close")
@@ -31,8 +56,10 @@ pub fn dialog_title(title: impl Into<SharedString>) -> impl IntoElement {
     )
 }
 
-pub fn field(state: &Entity<InputState>) -> Input {
-    Input::new(state).bordered(false)
+pub fn field(state: &Entity<InputState>, cx: &App) -> Input {
+    let theme = cx.theme();
+    // The kit fills light-mode inputs with the page color, which hides a borderless field.
+    Input::new(state).bordered(false).when(!theme.is_dark(), |input| input.bg(theme.secondary))
 }
 
 pub fn brand_mark(size: f32, cx: &App) -> Div {

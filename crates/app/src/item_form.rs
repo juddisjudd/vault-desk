@@ -501,7 +501,7 @@ impl ItemForm {
         match input {
             FieldInput::Multi(s) => Textarea::new(s).bordered(false).into_any_element(),
             FieldInput::Line(s) => {
-                let mut el = field(s).aria_label(spec.label);
+                let mut el = field(s, cx).aria_label(spec.label);
                 if with_icon {
                     let ico = match spec.key {
                         "username" => Ico::User,
@@ -576,7 +576,7 @@ impl ItemForm {
             .gap_2()
             .children(self.uris.iter().map(|row| {
                 let id = row.id;
-                field(&row.input).aria_label("Website").prefix(field_icon(Ico::Globe, cx)).suffix(
+                field(&row.input, cx).aria_label("Website").prefix(field_icon(Ico::Globe, cx)).suffix(
                     btn(SharedString::from(format!("rm-uri-{id}")))
                         .ghost()
                         .xsmall()
@@ -606,9 +606,9 @@ impl ItemForm {
                 let id = row.id;
                 let hidden = row.kind == CustomFieldKind::Hidden;
                 let linked = row.kind == CustomFieldKind::Linked;
-                h_flex().gap_2().child(div().w(px(180.)).child(field(&row.name).aria_label("Field name"))).child(
+                h_flex().gap_2().child(div().w(px(180.)).child(field(&row.name, cx).aria_label("Field name"))).child(
                     div().flex_1().child(
-                        field(&row.value).aria_label("Field value").disabled(linked).suffix(
+                        field(&row.value, cx).aria_label("Field value").disabled(linked).suffix(
                             h_flex()
                                 .child(
                                     btn(SharedString::from(format!("hide-{id}")))
@@ -694,7 +694,7 @@ impl Render for ItemForm {
                     .gap_2()
                     .flex_none()
                     .child(div().flex_1().min_w_0().child(
-                        field(&self.name).appearance(false).large().text_xl().font_semibold().aria_label("Name"),
+                        field(&self.name, cx).appearance(false).large().text_xl().font_semibold().aria_label("Name"),
                     ))
                     .child(
                         btn("favorite")

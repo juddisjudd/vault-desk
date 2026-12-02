@@ -90,7 +90,7 @@ impl Render for Picker {
         v_flex()
             .gap_3()
             .child(div().text_sm().text_color(theme.muted_foreground).child(intro))
-            .child(field(&self.search).aria_label("Search logins"))
+            .child(field(&self.search, cx).aria_label("Search logins"))
             .child(v_flex().gap_1().children(rows.into_iter().enumerate().map(|(i, choice)| {
                 let id = choice.id.clone();
                 h_flex()

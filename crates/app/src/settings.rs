@@ -14,7 +14,9 @@ use vault_desk_core::store::ThemePreference;
 use vault_desk_core::transfer::ExportFormat;
 
 use crate::platform;
-use crate::ui::{Ico, btn, count, dialog_title, error_text, field, field_icon, icon, time_ago, vaultwarden_mark};
+use crate::ui::{
+    Ico, btn, count, dialog_title, error_text, field, field_icon, icon, selectable, time_ago, vaultwarden_mark,
+};
 use crate::updater::{self, UpdateStatus, Updater};
 use crate::{quick_unlock, state, theme};
 use zeroize::Zeroizing;
@@ -261,7 +263,7 @@ impl SettingsPage {
                                 .text_color(cx.theme().muted_foreground)
                                 .child("Unlock VaultDesk with this PIN instead of your master password."),
                         )
-                        .child(field(&input).mask_toggle())
+                        .child(field(&input, cx).mask_toggle())
                         .children(error.borrow().clone().map(|e| error_text(e, cx)))
                         .child(
                             Checkbox::new("pin-ask-on-start")
@@ -488,11 +490,11 @@ impl SettingsPage {
             .children(sources)
             .child(formats)
             .when(format == ExportFormat::EncryptedJson, |el| {
-                el.child(field(&self.export_password).aria_label("File password").mask_toggle())
-                    .child(field(&self.export_confirm).aria_label("Confirm file password").mask_toggle())
+                el.child(field(&self.export_password, cx).aria_label("File password").mask_toggle())
+                    .child(field(&self.export_confirm, cx).aria_label("Confirm file password").mask_toggle())
             })
             .children(warning.map(|w| div().text_xs().text_color(theme.warning).child(w)))
-            .child(field(&self.master_password).aria_label("Master password").prefix(field_icon(Ico::Lock, cx)))
+            .child(field(&self.master_password, cx).aria_label("Master password").prefix(field_icon(Ico::Lock, cx)))
             .when_some(
                 match &self.export_ui {
                     ExportUi::Error(e) => Some(e.clone()),
@@ -549,7 +551,7 @@ impl SettingsPage {
             ImportUi::NeedsPassword(error) => {
                 body = body
                     .child(div().text_xs().text_color(theme.muted_foreground).child("This file is password protected."))
-                    .child(field(&self.import_password).aria_label("File password").mask_toggle())
+                    .child(field(&self.import_password, cx).aria_label("File password").mask_toggle())
                     .children(error.map(|e| error_text(e, cx)))
                     .child(h_flex().justify_end().child(
                         btn("import-unlock").primary().small().label("Continue").on_click(cx.listener(
@@ -758,6 +760,63 @@ fn segmented<T: Copy + PartialEq + 'static>(
         .into_any_element()
 }
 
+impl SettingsPage {
+    fn render_palettes(cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let (current, dark) = theme::current(cx);
+        let tiles = theme::PALETTES.iter().map(|palette| {
+            let active = palette.id == current.id;
+            let scheme = palette.scheme(dark);
+            v_flex()
+                .id(SharedString::from(format!("palette-{}", palette.id)))
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(if active { theme.primary } else { theme.border })
+                .when(!active, |el| el.hover(|s| s.border_color(theme.list_active_border)))
+                .overflow_hidden()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .relative()
+                        .h(px(64.))
+                        .bg(scheme.bg)
+                        .child(theme::horizon(palette, dark).absolute().left_0().bottom_0().w_full().h(px(46.)))
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(10.))
+                                .left(px(10.))
+                                .w(px(20.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(scheme.accent),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .text_xs()
+                        .when(active, |d| d.text_color(theme.foreground))
+                        .when(!active, |d| d.text_color(theme.muted_foreground))
+                        .child(palette.name),
+                )
+                .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                    state::update_settings(cx, |s| s.palette = palette.id.into());
+                    theme::apply(Some(window), cx);
+                    cx.notify();
+                }))
+        });
+        v_flex()
+            .px_4()
+            .py_3()
+            .gap_3()
+            .child(div().text_sm().child("Theme"))
+            .child(div().grid().grid_cols(4).gap_3().children(tiles))
+            .into_any_element()
+    }
+}
+
 fn row(
     title: impl Into<SharedString>,
     detail: Option<SharedString>,
@@ -783,9 +842,9 @@ fn row(
 
 fn card(rows: Vec<AnyElement>, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let mut card = v_flex().rounded(theme.radius_lg).bg(theme.popover);
+    let mut card = v_flex().rounded(theme.radius_lg).bg(theme.popover).border_1().border_color(theme.border);
     for (i, r) in rows.into_iter().enumerate() {
-        card = card.child(div().when(i > 0, |d| d.border_t_1().border_color(theme.background)).child(r));
+        card = card.child(div().when(i > 0, |d| d.border_t_1().border_color(theme.border)).child(r));
     }
     card.into_any_element()
 }
@@ -974,15 +1033,16 @@ impl SettingsPage {
                 rows
             }
             Section::Appearance => {
-                let appearance = segmented("theme", &THEME_CHOICES, settings.theme, cx, |v, window, cx| {
+                let mode = segmented("theme", &THEME_CHOICES, settings.theme, cx, |v, window, cx| {
                     state::update_settings(cx, |s| s.theme = v);
-                    theme::apply(v, Some(window), cx);
+                    theme::apply(Some(window), cx);
                 });
                 let icons = Self::toggle("show-icons", settings.show_icons, false, cx, |_, v, _, cx| {
                     state::update_settings(cx, |s| s.show_icons = v)
                 });
                 vec![
-                    row("Theme", None, appearance, cx),
+                    row("Mode", None, mode, cx),
+                    Self::render_palettes(cx),
                     row(
                         "Show website icons",
                         Some("Your server fetches them, so it can see which websites are in your vault.".into()),
@@ -1062,8 +1122,8 @@ impl SettingsPage {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_connection(cx))),
                     ),
             )
-            .child(field(&self.cf_id).aria_label("Cloudflare Access client ID"))
-            .child(field(&self.cf_secret).aria_label("Cloudflare Access client secret").mask_toggle())
+            .child(field(&self.cf_id, cx).aria_label("Cloudflare Access client ID"))
+            .child(field(&self.cf_secret, cx).aria_label("Cloudflare Access client secret").mask_toggle())
             .into_any_element()
     }
 
@@ -1077,7 +1137,7 @@ impl SettingsPage {
             .border_r_1()
             .border_color(theme.sidebar_border)
             .child(
-                h_flex().px_2().h(px(60.)).child(
+                h_flex().px_2().h(px(60.)).flex_none().border_b_1().border_color(theme.sidebar_border).child(
                     btn("settings-back")
                         .ghost()
                         .small()
@@ -1087,18 +1147,14 @@ impl SettingsPage {
                         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::Close))),
                 ),
             )
-            .child(v_flex().px_2().gap_0p5().children(Section::all().into_iter().map(|section| {
+            .child(v_flex().px_2().py_2().gap_0p5().children(Section::all().into_iter().map(|section| {
                 let active = self.section == section;
-                h_flex()
-                    .id(SharedString::from(format!("settings-nav-{}", section.label())))
+                selectable(h_flex().id(SharedString::from(format!("settings-nav-{}", section.label()))), active, cx)
                     .h(px(30.))
                     .px_2()
                     .gap_2()
-                    .rounded(theme.radius)
-                    .cursor_pointer()
                     .text_sm()
-                    .when(active, |el| el.bg(theme.sidebar_accent).text_color(theme.foreground))
-                    .when(!active, |el| el.text_color(theme.muted_foreground).hover(|s| s.bg(theme.list_hover)))
+                    .when(!active, |el| el.text_color(theme.muted_foreground))
                     .child(icon(section.icon()).size(px(15.)).text_color(if active {
                         theme.primary
                     } else {

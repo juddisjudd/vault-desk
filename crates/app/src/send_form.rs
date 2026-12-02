@@ -346,7 +346,7 @@ impl Render for SendForm {
                     .gap_2()
                     .flex_none()
                     .child(div().flex_1().min_w_0().child(
-                        field(&self.name).appearance(false).large().text_xl().font_semibold().aria_label("Name"),
+                        field(&self.name, cx).appearance(false).large().text_xl().font_semibold().aria_label("Name"),
                     ))
                     .child(
                         btn("cancel")
@@ -403,12 +403,12 @@ impl Render for SendForm {
                                 ))
                                 .child(labeled(
                                     "Maximum number of opens",
-                                    field(&self.max_access).aria_label("Maximum number of opens"),
+                                    field(&self.max_access, cx).aria_label("Maximum number of opens"),
                                     cx,
                                 ))
                                 .child(labeled(
                                     "Password",
-                                    field(&self.password).mask_toggle().aria_label("Password"),
+                                    field(&self.password, cx).mask_toggle().aria_label("Password"),
                                     cx,
                                 )),
                         )

@@ -13,7 +13,7 @@ use crate::accounts;
 use crate::app::AppView;
 use crate::hello::{self, HelloError};
 use crate::ui::{Ico, brand_mark, btn, error_text, field, icon};
-use crate::{quick_unlock as quick, state};
+use crate::{quick_unlock as quick, state, theme};
 
 enum HelloFailure {
     Canceled,
@@ -221,78 +221,85 @@ impl Render for UnlockView {
         let email = account.map(|a| a.email.clone()).unwrap_or_default();
         let host = accounts::host(account.map(|a| a.server_url.as_str()).unwrap_or_default());
         let secret = if self.use_pin {
-            field(&self.pin).large().aria_label("PIN").mask_toggle()
+            field(&self.pin, cx).large().aria_label("PIN").mask_toggle()
         } else {
-            field(&self.password).large().aria_label("Master password").mask_toggle()
+            field(&self.password, cx).large().aria_label("Master password").mask_toggle()
         };
         let switch_label = match (self.use_pin, self.pin_key.is_some()) {
             (true, _) => Some("Use master password"),
             (false, true) => Some("Use PIN"),
             (false, false) => None,
         };
-        v_flex().size_full().items_center().justify_center().child(
-            v_flex()
-                .w(px(340.))
-                .gap_6()
-                .child(
-                    v_flex().items_center().gap_3().child(brand_mark(56., cx)).child(
-                        v_flex()
-                            .items_center()
-                            .child(accounts::switcher(
-                                btn("account-switcher")
-                                    .ghost()
-                                    .child(accounts::trigger_label(email, cx).text_base().font_medium()),
-                                self.app.clone(),
-                            ))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(host)),
-                    ),
-                )
-                .child(
-                    v_flex()
-                        .gap_3()
-                        .when_some(self.notice.clone(), |el, notice| {
-                            el.child(div().px_1().text_sm().text_color(theme.warning).child(notice))
-                        })
-                        .child(secret)
-                        .children(self.error.clone().map(|e| error_text(e, cx).px_1()))
-                        .child(
-                            btn("unlock")
-                                .primary()
-                                .label("Unlock")
-                                .w_full()
-                                .loading(self.busy)
-                                .disabled(self.hello_busy)
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.unlock(window, cx))),
-                        )
-                        .when(self.hello.is_some(), |el| {
-                            el.child(
-                                btn("unlock-hello")
-                                    .outline()
-                                    .icon(icon(Ico::ScanFace))
-                                    .label("Unlock with Windows Hello")
-                                    .w_full()
-                                    .loading(self.hello_busy)
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.unlock_with_hello(window, cx)
-                                    })),
-                            )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .justify_center()
-                        .gap_2()
-                        .when_some(switch_label, |el, label| {
-                            let to_pin = !self.use_pin;
-                            el.child(btn("switch-secret").ghost().small().label(label).on_click(
-                                cx.listener(move |this, _: &ClickEvent, window, cx| this.use_pin(to_pin, window, cx)),
-                            ))
-                        })
-                        .child(
-                            btn("logout").ghost().small().label("Log out").on_click(cx.listener(Self::confirm_logout)),
+        theme::above_horizon(
+            v_flex().size_full().items_center().justify_center().child(
+                v_flex()
+                    .w(px(340.))
+                    .gap_6()
+                    .child(
+                        v_flex().items_center().gap_3().child(brand_mark(56., cx)).child(
+                            v_flex()
+                                .items_center()
+                                .child(accounts::switcher(
+                                    btn("account-switcher")
+                                        .ghost()
+                                        .child(accounts::trigger_label(email, cx).text_base().font_medium()),
+                                    self.app.clone(),
+                                ))
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(host)),
                         ),
-                ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_3()
+                            .when_some(self.notice.clone(), |el, notice| {
+                                el.child(div().px_1().text_sm().text_color(theme.warning).child(notice))
+                            })
+                            .child(secret)
+                            .children(self.error.clone().map(|e| error_text(e, cx).px_1()))
+                            .child(
+                                btn("unlock")
+                                    .primary()
+                                    .label("Unlock")
+                                    .w_full()
+                                    .loading(self.busy)
+                                    .disabled(self.hello_busy)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.unlock(window, cx))),
+                            )
+                            .when(self.hello.is_some(), |el| {
+                                el.child(
+                                    btn("unlock-hello")
+                                        .outline()
+                                        .icon(icon(Ico::ScanFace))
+                                        .label("Unlock with Windows Hello")
+                                        .w_full()
+                                        .loading(self.hello_busy)
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                            this.unlock_with_hello(window, cx)
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_center()
+                            .gap_2()
+                            .when_some(switch_label, |el, label| {
+                                let to_pin = !self.use_pin;
+                                el.child(btn("switch-secret").ghost().small().label(label).on_click(cx.listener(
+                                    move |this, _: &ClickEvent, window, cx| this.use_pin(to_pin, window, cx),
+                                )))
+                            })
+                            .child(
+                                btn("logout")
+                                    .ghost()
+                                    .small()
+                                    .label("Log out")
+                                    .on_click(cx.listener(Self::confirm_logout)),
+                            ),
+                    ),
+            ),
+            cx,
         )
     }
 }

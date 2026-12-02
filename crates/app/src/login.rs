@@ -18,7 +18,7 @@ use crate::app::AppView;
 use crate::ui::{
     Ico, brand_mark, btn, error_text, field, field_icon, icon, mono_font, vaultwarden_mark, vaultwarden_wordmark,
 };
-use crate::{platform, security_key, state};
+use crate::{platform, security_key, state, theme};
 
 const CF_ID: &str = "CF-Access-Client-Id";
 const CF_SECRET: &str = "CF-Access-Client-Secret";
@@ -828,6 +828,8 @@ impl LoginView {
             .p_2()
             .rounded(theme.radius_lg)
             .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
             .child(
                 h_flex()
                     .h(px(24.))
@@ -837,8 +839,8 @@ impl LoginView {
                     .child(div().flex_1().text_sm().child("Cloudflare Access"))
                     .child(div().text_xs().text_color(status_color).child(status)),
             )
-            .child(field(&self.cf_id).aria_label("Cloudflare Access client ID"))
-            .child(field(&self.cf_secret).aria_label("Cloudflare Access client secret").mask_toggle())
+            .child(field(&self.cf_id, cx).aria_label("Cloudflare Access client ID"))
+            .child(field(&self.cf_secret, cx).aria_label("Cloudflare Access client secret").mask_toggle())
     }
 
     fn render_credentials(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -870,7 +872,7 @@ impl LoginView {
                 v_flex()
                     .gap_2()
                     .child(
-                        field(&self.server).aria_label("Server URL").prefix(server_icon).suffix(
+                        field(&self.server, cx).aria_label("Server URL").prefix(server_icon).suffix(
                             h_flex()
                                 .gap_0p5()
                                 .child(
@@ -905,9 +907,15 @@ impl LoginView {
                     .when(open, |el| el.child(self.render_cloudflare(cx))),
             )
             .child(
-                v_flex().gap_2().child(field(&self.email).aria_label("Email").prefix(field_icon(Ico::Mail, cx))).child(
-                    field(&self.password).aria_label("Master password").prefix(field_icon(Ico::Lock, cx)).mask_toggle(),
-                ),
+                v_flex()
+                    .gap_2()
+                    .child(field(&self.email, cx).aria_label("Email").prefix(field_icon(Ico::Mail, cx)))
+                    .child(
+                        field(&self.password, cx)
+                            .aria_label("Master password")
+                            .prefix(field_icon(Ico::Lock, cx))
+                            .mask_toggle(),
+                    ),
             )
             .child(
                 v_flex()
@@ -981,7 +989,7 @@ impl LoginView {
             SsoStage::Identifier(input) => v_flex()
                 .gap_3()
                 .child(note("Enter your organization's SSO identifier. Your administrator can give it to you.".into()))
-                .child(field(input).aria_label("SSO identifier").prefix(field_icon(Ico::Building, cx)))
+                .child(field(input, cx).aria_label("SSO identifier").prefix(field_icon(Ico::Building, cx)))
                 .child(
                     btn("sso-continue")
                         .primary()
@@ -1016,7 +1024,9 @@ impl LoginView {
                     format!("Signed in as {}. Enter your master password to decrypt your vault.", pending.email())
                         .into(),
                 ))
-                .child(field(password).aria_label("Master password").prefix(field_icon(Ico::Lock, cx)).mask_toggle())
+                .child(
+                    field(password, cx).aria_label("Master password").prefix(field_icon(Ico::Lock, cx)).mask_toggle(),
+                )
                 .child(
                     btn("sso-unlock")
                         .primary()
@@ -1080,7 +1090,7 @@ impl LoginView {
             .gap_3()
             .children(methods)
             .child(div().px_1().text_sm().text_color(theme.muted_foreground).child(prompt))
-            .when(show_field, |el| el.child(field(&step.code).large().aria_label(field_label)))
+            .when(show_field, |el| el.child(field(&step.code, cx).large().aria_label(field_label)))
             .child(
                 Checkbox::new("remember")
                     .cursor_pointer()
@@ -1142,35 +1152,38 @@ impl Render for LoginView {
             self.render_credentials(cx).into_any_element()
         };
         let error = self.error.clone().map(|e| error_text(e, cx).px_1());
-        div().id("login-scroll").size_full().overflow_y_scroll().child(
-            v_flex().min_h_full().items_center().justify_center().py_10().child(
-                v_flex()
-                    .w(px(360.))
-                    .gap_8()
-                    .child(
-                        v_flex().gap_3().items_center().child(brand_mark(56., cx)).child(
-                            v_flex()
-                                .items_center()
-                                .gap_1()
-                                .child(div().text_2xl().font_semibold().child("VaultDesk"))
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("for")
-                                        .child(vaultwarden_wordmark(13., cx.theme().muted_foreground)),
-                                ),
-                        ),
-                    )
-                    .child(v_flex().gap_3().child(body).children(error))
-                    .when(self.has_others, |el| {
-                        el.child(h_flex().justify_center().child(accounts::switcher(
-                            btn("account-switcher").ghost().small().label("Switch account").dropdown_caret(true),
-                            self.app.clone(),
-                        )))
-                    }),
+        theme::above_horizon(
+            div().id("login-scroll").size_full().overflow_y_scroll().child(
+                v_flex().min_h_full().items_center().justify_center().py_10().child(
+                    v_flex()
+                        .w(px(360.))
+                        .gap_8()
+                        .child(
+                            v_flex().gap_3().items_center().child(brand_mark(56., cx)).child(
+                                v_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().text_2xl().font_semibold().child("VaultDesk"))
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("for")
+                                            .child(vaultwarden_wordmark(13., cx.theme().muted_foreground)),
+                                    ),
+                            ),
+                        )
+                        .child(v_flex().gap_3().child(body).children(error))
+                        .when(self.has_others, |el| {
+                            el.child(h_flex().justify_center().child(accounts::switcher(
+                                btn("account-switcher").ghost().small().label("Switch account").dropdown_caret(true),
+                                self.app.clone(),
+                            )))
+                        }),
+                ),
             ),
+            cx,
         )
     }
 }
