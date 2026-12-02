@@ -128,6 +128,9 @@ Export from the other app, then choose the file in VaultDesk. VaultDesk tells th
 
 | From | File to choose |
 | --- | --- |
+| Chrome, Brave | **Export passwords** in the browser's password manager settings (`chrome://password-manager/settings`) |
+| Edge | **Export passwords** in Edge's password settings (`edge://wallet/passwords`) |
+| Firefox | **Export Logins** in the menu of `about:logins` |
 | 1Password | The `.1pux` export (1Password 8) |
 | LastPass | The CSV export |
 | KeePass 2 | **File → Export → KeePass XML (2.x)** |
@@ -144,6 +147,10 @@ Export from the other app, then choose the file in VaultDesk. VaultDesk tells th
 - Extra fields become custom fields. Fields the source marks secret become hidden fields.
 - Items in the source's trash are skipped. Archived items are imported as normal items.
 - Attachments are not imported.
+- Android app logins from Chrome keep their app link, so Bitwarden's Android app can fill them.
+- Most export files are not encrypted. Delete the file after the import: anyone who opens it can read your passwords.
+
+VaultDesk reads browser passwords from the browser's export file, not from the browser's own files.
 
 ## SSH agent
 

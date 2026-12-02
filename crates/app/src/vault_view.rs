@@ -1582,7 +1582,7 @@ impl VaultView {
             }
         };
         page.update(cx, |p, cx| p.set_import_ui(ImportUi::Importing, window, cx));
-        let count = bundle.items.len();
+        let (count, plain_text) = (bundle.items.len(), bundle.plain_text);
         let api = self.session.api.clone();
         let task = cx.background_spawn(async move { api.import(&body) });
         cx.spawn_in(window, async move |this, cx| {
@@ -1591,7 +1591,11 @@ impl VaultView {
                 let ui = match result {
                     Ok(()) => {
                         this.sync(cx);
-                        ImportUi::Done(format!("Imported {}.", crate::ui::count(count, "item", "items")).into())
+                        let mut message = format!("Imported {}.", crate::ui::count(count, "item", "items"));
+                        if plain_text {
+                            message.push_str(" Now delete the file: anyone who opens it can read your passwords.");
+                        }
+                        ImportUi::Done(message.into())
                     }
                     Err(e) => {
                         if this.handle_api_error(&e, window, cx) {

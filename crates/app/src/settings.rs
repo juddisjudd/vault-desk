@@ -523,7 +523,7 @@ impl SettingsPage {
             ImportUi::Done(msg) => (msg.clone(), theme.success),
             ImportUi::Error(msg) => (msg.clone(), theme.danger),
             _ => (
-                "Exports from Bitwarden, 1Password, LastPass, KeePass, Dashlane, Proton Pass and more.".into(),
+                "Exports from Bitwarden, Chrome, Edge, 1Password, LastPass, KeePass and more.".into(),
                 theme.muted_foreground,
             ),
         };

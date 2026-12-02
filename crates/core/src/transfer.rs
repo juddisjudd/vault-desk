@@ -40,6 +40,7 @@ pub struct ImportBundle {
     pub folders: Vec<String>,
     pub items: Vec<ImportItem>,
     pub skipped: usize,
+    pub plain_text: bool,
 }
 
 pub enum Parsed {
@@ -330,7 +331,7 @@ fn bundle_from_plain_json(root: &Value) -> ImportBundle {
             None => skipped += 1,
         }
     }
-    ImportBundle { source: "Bitwarden", folders, items, skipped }
+    ImportBundle { source: "Bitwarden", folders, items, skipped, plain_text: true }
 }
 
 fn bundle_from_account_json(root: &Value, vault: &Vault) -> Result<ImportBundle> {
@@ -365,7 +366,7 @@ fn bundle_from_account_json(root: &Value, vault: &Vault) -> Result<ImportBundle>
             None => skipped += 1,
         }
     }
-    Ok(ImportBundle { source: "Bitwarden", folders, items, skipped })
+    Ok(ImportBundle { source: "Bitwarden", folders, items, skipped, plain_text: false })
 }
 
 fn parse_json(root: Value, password: Option<&str>, vault: &Vault) -> Result<Parsed> {
@@ -391,7 +392,7 @@ fn parse_json(root: Value, password: Option<&str>, vault: &Vault) -> Result<Pars
     }
     let data = str_field(&root, "data").ok_or_else(|| Error::Protocol("the export has no data".into()))?;
     let plain: Value = serde_json::from_str(&key.decrypt_str(&data)?)?;
-    Ok(Parsed::Ready(bundle_from_plain_json(&plain)))
+    Ok(Parsed::Ready(ImportBundle { plain_text: false, ..bundle_from_plain_json(&plain) }))
 }
 
 fn parse_csv(content: &str) -> Result<ImportBundle> {
@@ -474,7 +475,7 @@ fn parse_csv(content: &str) -> Result<ImportBundle> {
         });
         items.push(ImportItem { draft: d, folder });
     }
-    Ok(ImportBundle { source: "CSV", folders, items, skipped })
+    Ok(ImportBundle { source: "CSV", folders, items, skipped, plain_text: true })
 }
 
 pub fn parse(content: &[u8], password: Option<&str>, vault: &Vault) -> Result<Parsed> {
@@ -581,7 +582,9 @@ mod tests {
         assert!(!text.contains("pw-1"));
         assert!(matches!(parse(text.as_bytes(), None, &v).unwrap(), Parsed::NeedsPassword));
         assert!(matches!(parse(text.as_bytes(), Some("nope"), &v), Err(Error::WrongPassword)));
-        assert_eq!(ready(parse(text.as_bytes(), Some("file-pw"), &v).unwrap()).items.len(), 3);
+        let bundle = ready(parse(text.as_bytes(), Some("file-pw"), &v).unwrap());
+        assert_eq!(bundle.items.len(), 3);
+        assert!(!bundle.plain_text);
     }
 
     #[test]

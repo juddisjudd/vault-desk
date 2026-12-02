@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use crate::transfer::{ImportBundle, ImportItem};
 use crate::vault::{CustomField, CustomFieldKind, ItemDraft, ItemKind, UriEntry};
 
+mod chrome;
 mod dashlane;
 mod enpass;
 mod keepass;
@@ -66,7 +67,13 @@ impl Builder {
     }
 
     pub fn finish(self) -> ImportBundle {
-        ImportBundle { source: self.source, folders: self.folders, items: self.items, skipped: self.skipped }
+        ImportBundle {
+            source: self.source,
+            folders: self.folders,
+            items: self.items,
+            skipped: self.skipped,
+            plain_text: true,
+        }
     }
 }
 
@@ -434,6 +441,7 @@ impl Row<'_> {
 type CsvFormat = (fn(&Table) -> bool, fn(&Table) -> ImportBundle);
 
 const CSV_FORMATS: &[CsvFormat] = &[
+    (chrome::matches, chrome::parse),
     (lastpass::matches, lastpass::parse),
     (keepassx::matches, keepassx::parse),
     (nordpass::matches, nordpass::parse),
@@ -505,7 +513,7 @@ mod tests {
             Some("LastPass")
         );
         assert_eq!(csv_source("Title,URL,Username,Password,Notes,OTPAuth\nA,https://a.example,a,b,,\n"), None);
-        assert_eq!(csv_source("name,url,username,password,note\nA,https://a.example,a,b,\n"), None);
+        assert_eq!(csv_source("name,url,username,password,note\nA,https://a.example,a,b,\n"), Some("browser"));
         assert_eq!(
             csv_source(
                 "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n,,login,A,,,0,https://a.example,a,b,\n"
