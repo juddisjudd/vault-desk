@@ -7,6 +7,7 @@ pub mod health;
 pub mod icons;
 mod json;
 pub mod notifications;
+pub mod policy;
 pub mod quick_unlock;
 pub mod sends;
 pub mod session;

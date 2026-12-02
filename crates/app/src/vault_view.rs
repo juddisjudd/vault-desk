@@ -18,14 +18,15 @@ use vault_desk_core::notifications::HubEvent;
 use vault_desk_core::quick_unlock::{self, HelloUnlock};
 use vault_desk_core::session::{self, Session};
 use vault_desk_core::totp;
-use vault_desk_core::transfer::{self, ExportFormat, ImportBundle, Parsed};
+use vault_desk_core::transfer::{self, ExportFormat, ExportSet, ImportBundle, Parsed};
 use vault_desk_core::vault::{AttachmentUpload, CustomFieldKind, ItemDraft, ItemKind, VaultItem};
 
 use crate::app::{AppView, CopyPassword, CopyTotp, CopyUsername, FocusSearch, NewItem, OpenGenerator, SyncNow};
+use crate::assign::AssignPanel;
 use crate::generator::GeneratorPanel;
 use crate::hello::HelloError;
 use crate::icons::IconLoader;
-use crate::item_form::{FormEvent, ItemForm, kind_icon};
+use crate::item_form::{FolderSelect, FormEvent, ItemForm, kind_icon};
 use crate::live_sync::LiveSync;
 use crate::send_form::SendForm;
 use crate::settings::{ExportUi, ImportUi, SettingsEvent, SettingsPage};
@@ -35,6 +36,7 @@ use crate::ui::{
     time_ago,
 };
 
+mod bulk;
 mod sends;
 
 const SIDEBAR_W: f32 = 236.;
@@ -132,6 +134,9 @@ pub struct VaultView {
     revealed: HashSet<String>,
     reprompt_passed: HashSet<String>,
     editor: Option<Entity<ItemForm>>,
+    assign: Option<Entity<AssignPanel>>,
+    marked: Vec<String>,
+    bulk_folder: Option<Entity<FolderSelect>>,
     send_selected: Option<String>,
     send_editor: Option<Entity<SendForm>>,
     settings: Option<Entity<SettingsPage>>,
@@ -271,6 +276,9 @@ impl VaultView {
             revealed: HashSet::new(),
             reprompt_passed: HashSet::new(),
             editor: None,
+            assign: None,
+            marked: Vec::new(),
+            bulk_folder: None,
             send_selected: None,
             send_editor: None,
             settings: None,
@@ -294,6 +302,7 @@ impl VaultView {
             ],
         };
         view.refresh_visible(cx);
+        view.apply_policies(cx);
         // Reserved .invalid hosts (the demo vault) can never answer.
         if !view.session.api.base_url().ends_with(".invalid") {
             view.sync(cx);
@@ -333,6 +342,13 @@ impl VaultView {
         let items = &self.session.vault.items;
         self.visible =
             (0..items.len()).filter(|&i| self.matches_filter(&items[i]) && items[i].matches(&self.query)).collect();
+        if !self.marked.is_empty() {
+            let shown: HashSet<&str> = self.visible.iter().map(|&i| items[i].id.as_str()).collect();
+            self.marked.retain(|id| shown.contains(id.as_str()));
+            if self.marked.len() < 2 {
+                self.marked.clear();
+            }
+        }
         cx.notify();
     }
 
@@ -346,6 +362,8 @@ impl VaultView {
 
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.settings = None;
+        self.marked.clear();
+        self.assign = None;
         self.filter = filter;
         self.refresh_visible(cx);
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -411,6 +429,7 @@ impl VaultView {
                         this.session.vault = vault;
                         this.sync_error = None;
                         this.refresh_visible(cx);
+                        this.apply_policies(cx);
                         this.persist(true, cx);
                         if let Some(page) = &this.settings {
                             let last = this.session.account.last_sync.clone();
@@ -496,7 +515,10 @@ impl VaultView {
     fn open_editor(&mut self, draft: ItemDraft, window: &mut Window, cx: &mut Context<Self>) {
         let folders = self.session.vault.folders.clone();
         let email = self.session.account.email.clone();
-        let form = cx.new(|cx| ItemForm::new(draft, &folders, email, window, cx));
+        let context = self.form_context();
+        self.assign = None;
+        self.marked.clear();
+        let form = cx.new(|cx| ItemForm::new(draft, &folders, context, email, window, cx));
         self._subscriptions.push(cx.subscribe_in(
             &form,
             window,
@@ -505,7 +527,7 @@ impl VaultView {
                     this.editor = None;
                     cx.notify();
                 }
-                FormEvent::Save(draft) => this.save_draft(form.clone(), draft.clone(), window, cx),
+                FormEvent::Save(draft) => this.save_draft(form.clone(), (**draft).clone(), window, cx),
             },
         ));
         self.editor = Some(form);
@@ -522,8 +544,17 @@ impl VaultView {
             _ => ItemKind::Login,
         };
         let mut draft = ItemDraft::new(kind);
-        if let Filter::Folder(Some(folder)) = &self.filter {
-            draft.folder_id = Some(folder.clone());
+        match &self.filter {
+            Filter::Folder(Some(folder)) => draft.folder_id = Some(folder.clone()),
+            Filter::Collection(id) => {
+                if let Some(c) = self.session.vault.collections.iter().find(|c| &c.id == id) {
+                    draft.org_id = Some(c.org_id.clone());
+                    if self.session.vault.writable_collections(&c.org_id).iter().any(|w| &w.id == id) {
+                        draft.collection_ids.push(id.clone());
+                    }
+                }
+            }
+            _ => {}
         }
         draft.favorite = self.filter == Filter::Favorites;
         self.open_editor(draft, window, cx);
@@ -540,10 +571,12 @@ impl VaultView {
         form.update(cx, |f, cx| f.set_saving(true, cx));
         let api = self.session.api.clone();
         let id = draft.id.clone();
+        let (org, collection_ids) = (draft.org_id.clone(), draft.collection_ids.clone());
         let task = cx.background_spawn(async move {
-            match &id {
-                Some(id) => api.update_cipher(id, &body),
-                None => api.create_cipher(&body),
+            match (&id, org) {
+                (Some(id), _) => api.update_cipher(id, &body),
+                (None, Some(_)) => api.create_org_cipher(&body, &collection_ids),
+                (None, None) => api.create_cipher(&body),
             }
         });
         let is_new = draft.id.is_none();
@@ -1187,6 +1220,8 @@ impl VaultView {
         let (email, server, last) = (account.email.clone(), account.server_url.clone(), account.last_sync.clone());
         let api = self.session.api.clone();
         let page = cx.new(|cx| SettingsPage::new(email, server, last, api, window, cx));
+        let sources = self.export_sources();
+        page.update(cx, |p, cx| p.set_export_sources(sources, cx));
         self._subscriptions.push(cx.subscribe_in(
             &page,
             window,
@@ -1203,9 +1238,15 @@ impl VaultView {
                         let _ = app.update(cx, |app, cx| app.logout(window, cx));
                     });
                 }
-                SettingsEvent::Export { format, file_password, master_password } => {
-                    this.export(page.clone(), *format, file_password.clone(), master_password.clone(), window, cx)
-                }
+                SettingsEvent::Export { source, format, file_password, master_password } => this.export(
+                    page.clone(),
+                    source.clone(),
+                    *format,
+                    file_password.clone(),
+                    master_password.clone(),
+                    window,
+                    cx,
+                ),
                 SettingsEvent::ImportPick => this.import_pick(page.clone(), window, cx),
                 SettingsEvent::ImportPassword(password) => {
                     let content = this.pending_import.as_ref().map(|p| p.content.clone()).unwrap_or_default();
@@ -1334,9 +1375,11 @@ impl VaultView {
         self.quick_unlock_changed(&page, "Windows Hello unlock is off.", window, cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn export(
         &mut self,
         page: Entity<SettingsPage>,
+        source: Option<String>,
         format: ExportFormat,
         file_password: Option<String>,
         master_password: String,
@@ -1349,16 +1392,40 @@ impl VaultView {
         let page_ui = |page: &Entity<SettingsPage>, ui: ExportUi, window: &mut Window, cx: &mut App| {
             page.update(cx, |p, cx| p.set_export_ui(ui, window, cx));
         };
+        let api = self.session.api.clone();
         cx.spawn_in(window, async move |this, cx| {
             if !verify.await {
                 let _ = cx
                     .update(|window, cx| page_ui(&page, ExportUi::Error("Wrong master password.".into()), window, cx));
                 return;
             }
-            let plain = this.update(cx, |this, _| match format {
-                ExportFormat::Csv => transfer::export_csv(&this.session.vault),
-                _ => {
-                    serde_json::to_string_pretty(&transfer::export_json_value(&this.session.vault)).map_err(Into::into)
+            let listing = match &source {
+                Some(org_id) => {
+                    let org_id = org_id.clone();
+                    match cx.background_spawn(async move { api.org_export(&org_id) }).await {
+                        Ok(listing) => Some(listing),
+                        Err(e) => {
+                            let message: SharedString = match &e {
+                                Error::Server { status: 401 | 403 | 404, .. } => {
+                                    "You don't have permission to export this organization.".into()
+                                }
+                                other => other.to_string().into(),
+                            };
+                            let _ = cx.update(|window, cx| page_ui(&page, ExportUi::Error(message), window, cx));
+                            return;
+                        }
+                    }
+                }
+                None => None,
+            };
+            let plain = this.update(cx, |this, _| {
+                let set = match (&source, &listing) {
+                    (Some(org_id), Some(listing)) => ExportSet::organization(&this.session.vault, org_id, listing)?,
+                    _ => ExportSet::personal(&this.session.vault),
+                };
+                match format {
+                    ExportFormat::Csv => transfer::export_csv(&set),
+                    _ => serde_json::to_string_pretty(&transfer::export_json_value(&set)).map_err(Into::into),
                 }
             });
             let plain = match plain {
@@ -1939,7 +2006,11 @@ impl VaultView {
                 let item = &self.session.vault.items[*self.visible.get(ix)?];
                 let favicon = self.favicon(item, cx);
                 let id = item.id.clone();
-                let active = self.selected.as_deref() == Some(item.id.as_str());
+                let active = if self.marked.is_empty() {
+                    self.selected.as_deref() == Some(item.id.as_str())
+                } else {
+                    self.marked.contains(&item.id)
+                };
                 let subtitle = item.subtitle();
                 Some(
                     div()
@@ -2006,9 +2077,8 @@ impl VaultView {
                                             )
                                         }),
                                 )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.editor = None;
-                                    this.select(Some(id.clone()), cx);
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                    this.click_row(id.clone(), ev.modifiers(), window, cx)
                                 })),
                         )
                         .into_any_element(),
@@ -2404,10 +2474,13 @@ impl VaultView {
                 )
         } else {
             let (fav_id, edit_id, trash_id) = (id.clone(), id.clone(), id.clone());
-            let (clone_id, archive_id, attach_id) = (id.clone(), id.clone(), id.clone());
+            let (clone_id, archive_id, attach_id, org_id) = (id.clone(), id.clone(), id.clone(), id.clone());
             let uploading = self.file_jobs.contains(&item.id);
             let archived = item.is_archived();
             let can_archive = self.session.vault.supports_archive || archived;
+            let can_organize = item.editable
+                && !item.decrypt_failed
+                && (item.org_id.is_some() || !self.session.vault.item_owners().is_empty());
             h_flex()
                 .gap_1()
                 .child(
@@ -2424,16 +2497,26 @@ impl VaultView {
                             this.toggle_favorite(fav_id.clone(), window, cx)
                         })),
                 )
-                .when(item.org_id.is_none(), |el| {
+                .child(
+                    btn("clone")
+                        .ghost()
+                        .small()
+                        .icon(icon(Ico::CopyPlus))
+                        .tooltip("Clone")
+                        .disabled(item.decrypt_failed)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.guarded(&clone_id, Guarded::Clone, window, cx)
+                        })),
+                )
+                .when(can_organize, |el| {
                     el.child(
-                        btn("clone")
+                        btn("organize")
                             .ghost()
                             .small()
-                            .icon(icon(Ico::CopyPlus))
-                            .tooltip("Clone")
-                            .disabled(item.decrypt_failed)
+                            .icon(icon(Ico::Building2))
+                            .tooltip(if item.org_id.is_some() { "Collections" } else { "Move to an organization" })
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.guarded(&clone_id, Guarded::Clone, window, cx)
+                                this.open_assign(vec![org_id.clone()], window, cx)
                             })),
                     )
                 })
@@ -2610,8 +2693,12 @@ impl Render for VaultView {
             return root.child(self.render_send_list(cx)).child(div().flex_1().h_full().min_w_0().child(pane));
         }
 
-        let detail: AnyElement = if let Some(editor) = &self.editor {
+        let detail: AnyElement = if let Some(panel) = &self.assign {
+            panel.clone().into_any_element()
+        } else if let Some(editor) = &self.editor {
             editor.clone().into_any_element()
+        } else if self.marked.len() > 1 {
+            self.render_bulk(cx)
         } else if let Some(item) = self.selected_item().cloned() {
             self.render_detail(item, cx).into_any_element()
         } else {

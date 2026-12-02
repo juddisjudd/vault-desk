@@ -2,6 +2,7 @@
 
 mod app;
 mod assets;
+mod assign;
 mod clipboard;
 #[cfg(debug_assertions)]
 mod demo;

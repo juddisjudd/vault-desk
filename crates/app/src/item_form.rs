@@ -1,20 +1,22 @@
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::select::{SearchableVec, Select, SelectItem, SelectState};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{ActiveTheme, Disableable, IndexPath, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use vault_desk_core::generator::{PasswordKind, generate_username};
 use vault_desk_core::health::{self, Strength};
-use vault_desk_core::vault::{CustomField, CustomFieldKind, FieldSpec, Folder, ItemDraft, ItemKind, UriEntry};
+use vault_desk_core::vault::{
+    Collection, CustomField, CustomFieldKind, FieldSpec, Folder, ItemDraft, ItemKind, Organization, UriEntry,
+};
 
 use crate::generator::generate_secret;
 use crate::state;
 use crate::ui::{Ico, btn, error_text, field, field_icon, icon, strength_meter};
 
 pub enum FormEvent {
-    Save(ItemDraft),
+    Save(Box<ItemDraft>),
     Cancel,
 }
 
@@ -22,6 +24,20 @@ pub enum FormEvent {
 pub struct FolderChoice {
     id: String,
     name: SharedString,
+}
+
+impl FolderChoice {
+    pub fn new(id: impl Into<String>, name: impl Into<SharedString>) -> Self {
+        Self { id: id.into(), name: name.into() }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct FormContext {
+    pub owners: Vec<Organization>,
+    pub collections: Vec<Collection>,
+    pub personal_allowed: bool,
+    pub restrict_cards: bool,
 }
 
 impl SelectItem for FolderChoice {
@@ -64,7 +80,7 @@ struct CustomRow {
     linked_id: Option<u64>,
 }
 
-type FolderSelect = SelectState<SearchableVec<FolderChoice>>;
+pub type FolderSelect = SelectState<SearchableVec<FolderChoice>>;
 
 pub struct ItemForm {
     base: ItemDraft,
@@ -76,6 +92,8 @@ pub struct ItemForm {
     custom: Vec<CustomRow>,
     next_id: usize,
     folder: Entity<FolderSelect>,
+    owner: Option<Entity<FolderSelect>>,
+    context: FormContext,
     favorite: bool,
     reprompt: bool,
     strength: Option<Strength>,
@@ -89,13 +107,46 @@ impl EventEmitter<FormEvent> for ItemForm {}
 
 impl ItemForm {
     pub fn new(
-        draft: ItemDraft,
+        mut draft: ItemDraft,
         folders: &[Folder],
+        context: FormContext,
         account_email: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let is_new = draft.id.is_none();
+        let mut subscriptions = Vec::new();
+        let owner = if is_new && !context.owners.is_empty() {
+            if draft.org_id.as_ref().is_none_or(|id| !context.owners.iter().any(|o| &o.id == id)) {
+                draft.org_id = (!context.personal_allowed).then(|| context.owners[0].id.clone());
+                draft.collection_ids.clear();
+            }
+            let mut choices = Vec::new();
+            if context.personal_allowed {
+                choices.push(FolderChoice::new("", "My vault"));
+            }
+            choices.extend(context.owners.iter().map(|o| FolderChoice::new(o.id.clone(), o.name.clone())));
+            let selected = choices.iter().position(|c| Some(&c.id) == draft.org_id.as_ref()).unwrap_or(0);
+            let owner =
+                cx.new(|cx| SelectState::new(SearchableVec::new(choices), Some(IndexPath::new(selected)), window, cx));
+            subscriptions.push(cx.subscribe_in(
+                &owner,
+                window,
+                |this: &mut Self, _, ev: &SelectEvent<SearchableVec<FolderChoice>>, _, cx| {
+                    let SelectEvent::Confirm(value) = ev;
+                    this.set_owner(value.clone().filter(|id| !id.is_empty()), cx);
+                },
+            ));
+            Some(owner)
+        } else {
+            None
+        };
+        if let Some(org) = draft.org_id.clone().filter(|_| is_new && draft.collection_ids.is_empty()) {
+            let mut writable = context.collections.iter().filter(|c| c.org_id == org);
+            if let (Some(only), None) = (writable.next(), writable.next()) {
+                draft.collection_ids.push(only.id.clone());
+            }
+        }
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name").default_value(draft.name.clone()));
         let notes = cx.new(|cx| {
             TextareaState::new(window, cx).auto_grow(3, 12).placeholder("Notes").default_value(draft.notes.clone())
@@ -107,12 +158,15 @@ impl ItemForm {
         let folder =
             cx.new(|cx| SelectState::new(SearchableVec::new(choices), Some(IndexPath::new(selected)), window, cx));
 
-        let save_on_enter = cx.subscribe_in(&name, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
+        subscriptions.push(cx.subscribe_in(&name, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 this.save(window, cx);
             }
-        });
+        }));
         name.update(cx, |s, cx| s.focus(window, cx));
+        if context.restrict_cards && is_new && draft.kind == ItemKind::Card {
+            draft.kind = ItemKind::Login;
+        }
 
         let mut form = Self {
             fields: Vec::new(),
@@ -123,6 +177,8 @@ impl ItemForm {
             name,
             notes,
             folder,
+            owner,
+            context,
             favorite: draft.favorite,
             reprompt: draft.reprompt,
             strength: None,
@@ -130,7 +186,7 @@ impl ItemForm {
             error: None,
             saving: false,
             base: draft.clone(),
-            _subscriptions: vec![save_on_enter],
+            _subscriptions: subscriptions,
         };
         form.fields = Self::build_fields(draft.kind, &draft, window, cx);
         form.watch_password(window, cx);
@@ -257,8 +313,85 @@ impl ItemForm {
             cx.notify();
             return;
         }
+        if self.is_new {
+            let problem = match &draft.org_id {
+                Some(_) if draft.collection_ids.is_empty() => Some("Choose at least one collection."),
+                None if !self.context.personal_allowed => Some(
+                    "Your organization requires items to belong to it, and you have no collection you can add items to.",
+                ),
+                _ => None,
+            };
+            if let Some(problem) = problem {
+                self.error = Some(problem.into());
+                cx.notify();
+                return;
+            }
+        }
         self.error = None;
-        cx.emit(FormEvent::Save(draft));
+        cx.emit(FormEvent::Save(Box::new(draft)));
+    }
+
+    fn set_owner(&mut self, org_id: Option<String>, cx: &mut Context<Self>) {
+        if self.base.org_id == org_id {
+            return;
+        }
+        self.base.collection_ids.clear();
+        if let Some(org) = &org_id {
+            let mut writable = self.context.collections.iter().filter(|c| &c.org_id == org);
+            if let (Some(only), None) = (writable.next(), writable.next()) {
+                self.base.collection_ids.push(only.id.clone());
+            }
+        }
+        self.base.org_id = org_id;
+        cx.notify();
+    }
+
+    fn toggle_collection(&mut self, id: String, on: bool, cx: &mut Context<Self>) {
+        self.base.collection_ids.retain(|c| c != &id);
+        if on {
+            self.base.collection_ids.push(id);
+        }
+        cx.notify();
+    }
+
+    fn render_owner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let owner = self.owner.as_ref()?;
+        let org = self.base.org_id.clone();
+        let collections: Vec<Collection> =
+            self.context.collections.iter().filter(|c| Some(&c.org_id) == org.as_ref()).cloned().collect();
+        let muted = cx.theme().muted_foreground;
+        Some(
+            v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(field_icon(Ico::Building2, cx))
+                        .child(div().w(px(260.)).child(Select::new(owner).appearance(false).cursor_pointer())),
+                )
+                .when(org.is_some(), |el| {
+                    el.child(
+                        v_flex()
+                            .pl(px(28.))
+                            .gap_2()
+                            .child(div().text_xs().text_color(muted).child("Collections"))
+                            .child(h_flex().flex_wrap().gap_x_4().gap_y_2().children(collections.into_iter().map(
+                                |c| {
+                                    let checked = self.base.collection_ids.contains(&c.id);
+                                    let id = c.id.clone();
+                                    Checkbox::new(SharedString::from(format!("col-{}", c.id)))
+                                        .cursor_pointer()
+                                        .label(c.name)
+                                        .checked(checked)
+                                        .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                                            this.toggle_collection(id.clone(), *on, cx)
+                                        }))
+                                },
+                            ))),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     pub fn set_saving(&mut self, saving: bool, cx: &mut Context<Self>) {
@@ -288,7 +421,7 @@ impl ItemForm {
     }
 
     fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let password = generate_secret(state::settings(cx));
+        let password = generate_secret(state::settings(cx), state::policies(cx));
         if let Some(input) = self.line_input("password") {
             input.update(cx, |s, cx| {
                 s.set_value(password, window, cx);
@@ -312,7 +445,9 @@ impl ItemForm {
     }
 
     fn render_type_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex().gap_1().flex_wrap().children(ItemKind::ALL.iter().map(|&kind| {
+        let restrict_cards = self.context.restrict_cards;
+        let kinds = ItemKind::ALL.iter().filter(move |&&k| !(restrict_cards && k == ItemKind::Card));
+        h_flex().gap_1().flex_wrap().children(kinds.map(|&kind| {
             let active = self.base.kind == kind;
             btn(SharedString::from(format!("kind-{}", kind.code())))
                 .small()
@@ -567,6 +702,7 @@ impl Render for ItemForm {
                         .max_w(px(720.))
                         .when(self.is_new, |el| el.child(self.render_type_picker(cx)))
                         .children(self.error.clone().map(|e| error_text(e, cx).px_1()))
+                        .children(self.render_owner(cx))
                         .child(h_flex().gap_2().child(field_icon(Ico::Folder, cx)).child(
                             div().w(px(260.)).child(Select::new(&self.folder).appearance(false).cursor_pointer()),
                         ))

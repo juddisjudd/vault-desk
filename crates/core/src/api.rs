@@ -19,6 +19,7 @@ const MAX_BODY: u64 = 256 * 1024 * 1024;
 const MAX_FILE: u64 = 600 * 1024 * 1024;
 const FILE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const ICON_TIMEOUT: Duration = Duration::from_secs(15);
+const BULK_LIMIT: usize = 500;
 
 #[derive(Clone, Copy)]
 enum Payload<'a> {
@@ -548,6 +549,63 @@ impl ApiClient {
 
     pub fn delete_cipher(&self, id: &str) -> Result<()> {
         self.authed("DELETE", &format!("/api/ciphers/{id}"), None).map(|_| ())
+    }
+
+    pub fn create_org_cipher(&self, body: &Value, collection_ids: &[String]) -> Result<Value> {
+        self.authed("POST", "/api/ciphers/create", Some(&json!({ "cipher": body, "collectionIds": collection_ids })))
+    }
+
+    pub fn share_cipher(&self, id: &str, body: &Value, collection_ids: &[String]) -> Result<Value> {
+        let payload = json!({ "cipher": body, "collectionIds": collection_ids });
+        self.authed("PUT", &format!("/api/ciphers/{id}/share"), Some(&payload))
+    }
+
+    pub fn share_ciphers(&self, ciphers: &[Value], collection_ids: &[String]) -> Result<()> {
+        for chunk in ciphers.chunks(BULK_LIMIT) {
+            let payload = json!({ "ciphers": chunk, "collectionIds": collection_ids });
+            self.authed("PUT", "/api/ciphers/share", Some(&payload))?;
+        }
+        Ok(())
+    }
+
+    pub fn update_cipher_collections(&self, id: &str, collection_ids: &[String]) -> Result<Value> {
+        let payload = json!({ "collectionIds": collection_ids });
+        self.authed("PUT", &format!("/api/ciphers/{id}/collections_v2"), Some(&payload))
+    }
+
+    fn bulk(&self, method: &str, path: &str, ids: &[String], extra: Option<(&str, Value)>) -> Result<()> {
+        for chunk in ids.chunks(BULK_LIMIT) {
+            let mut payload = json!({ "ids": chunk });
+            if let Some((key, value)) = &extra {
+                payload[*key] = value.clone();
+            }
+            self.authed(method, path, Some(&payload))?;
+        }
+        Ok(())
+    }
+
+    pub fn move_ciphers(&self, ids: &[String], folder_id: Option<&str>) -> Result<()> {
+        self.bulk("POST", "/api/ciphers/move", ids, Some(("folderId", json!(folder_id))))
+    }
+
+    pub fn trash_ciphers(&self, ids: &[String]) -> Result<()> {
+        self.bulk("PUT", "/api/ciphers/delete", ids, None)
+    }
+
+    pub fn delete_ciphers(&self, ids: &[String]) -> Result<()> {
+        self.bulk("POST", "/api/ciphers/delete", ids, None)
+    }
+
+    pub fn restore_ciphers(&self, ids: &[String]) -> Result<()> {
+        self.bulk("PUT", "/api/ciphers/restore", ids, None)
+    }
+
+    pub fn archive_ciphers(&self, ids: &[String], archived: bool) -> Result<()> {
+        self.bulk("PUT", if archived { "/api/ciphers/archive" } else { "/api/ciphers/unarchive" }, ids, None)
+    }
+
+    pub fn org_export(&self, org_id: &str) -> Result<Value> {
+        self.authed("GET", &format!("/api/organizations/{org_id}/export"), None)
     }
 
     pub fn import(&self, body: &Value) -> Result<()> {

@@ -9,15 +9,22 @@ use vault_desk_core::generator::{
     UsernameOptions, generate_passphrase, generate_password, generate_username,
 };
 use vault_desk_core::health::{self, Strength};
+use vault_desk_core::policy::{GeneratorPolicy, Policies};
 use vault_desk_core::store::Settings;
 
 use crate::state;
 use crate::ui::{Ico, btn, copy_value, icon, mono_font, strength_meter};
 
-pub fn generate_secret(settings: &Settings) -> String {
-    match settings.password_kind {
-        PasswordKind::Password => generate_password(&settings.generator),
-        PasswordKind::Passphrase => generate_passphrase(&settings.passphrase),
+pub fn generate_secret(settings: &Settings, policies: &Policies) -> String {
+    match policies.generator.as_ref() {
+        None => match settings.password_kind {
+            PasswordKind::Password => generate_password(&settings.generator),
+            PasswordKind::Passphrase => generate_passphrase(&settings.passphrase),
+        },
+        Some(policy) => match policy.kind(settings.password_kind) {
+            PasswordKind::Password => generate_password(&policy.password(&settings.generator)),
+            PasswordKind::Passphrase => generate_passphrase(&policy.passphrase(&settings.passphrase)),
+        },
     }
 }
 
@@ -42,6 +49,7 @@ pub struct GeneratorPanel {
     password: PasswordOptions,
     passphrase: PassphraseOptions,
     username: UsernameOptions,
+    policy: GeneratorPolicy,
     account_email: String,
     separator: Entity<InputState>,
     email: Entity<InputState>,
@@ -91,7 +99,8 @@ impl GeneratorPanel {
             cx.subscribe_in(&email, window, on_change(|this, v, cx| this.update_username(|o| o.email = v, cx))),
             cx.subscribe_in(&domain, window, on_change(|this, v, cx| this.update_username(|o| o.domain = v, cx))),
         ];
-        let mode = match settings.password_kind {
+        let policy = state::policies(cx).generator.clone().unwrap_or_default();
+        let mode = match policy.kind(settings.password_kind) {
             PasswordKind::Password => Mode::Password,
             PasswordKind::Passphrase => Mode::Passphrase,
         };
@@ -100,6 +109,7 @@ impl GeneratorPanel {
             password: settings.generator,
             passphrase: settings.passphrase,
             username: settings.username_generator,
+            policy,
             account_email,
             separator,
             email,
@@ -152,10 +162,17 @@ impl GeneratorPanel {
         self.regenerate(cx);
     }
 
+    fn mode_allowed(&self, mode: Mode) -> bool {
+        !matches!(
+            (self.policy.kind, mode),
+            (Some(PasswordKind::Password), Mode::Passphrase) | (Some(PasswordKind::Passphrase), Mode::Password)
+        )
+    }
+
     fn regenerate(&mut self, cx: &mut Context<Self>) {
         self.value = match self.mode {
-            Mode::Password => Some(generate_password(&self.password)),
-            Mode::Passphrase => Some(generate_passphrase(&self.passphrase)),
+            Mode::Password => Some(generate_password(&self.policy.password(&self.password))),
+            Mode::Passphrase => Some(generate_passphrase(&self.policy.passphrase(&self.passphrase))),
             Mode::Username => generate_username(&self.username, &self.account_email),
         };
         self.strength = match self.mode {
@@ -211,24 +228,31 @@ impl GeneratorPanel {
     }
 
     fn render_password_options(&self, cx: &mut Context<Self>) -> Div {
-        let length = self.password.length;
-        let o = self.password;
+        let o = self.policy.password(&self.password);
+        let p = &self.policy;
+        let length = o.length;
+        let min = MIN_LENGTH.max(p.min_length);
+        let (force_digits, force_symbols) = (p.digits || p.min_digits > 0, p.symbols || p.min_symbols > 0);
         v_flex()
             .gap_4()
             .child(
                 Self::stepper(
                     "length",
                     format!("{length} characters"),
-                    length > MIN_LENGTH,
+                    length > min,
                     length < MAX_LENGTH,
                     cx,
-                    |this, d, cx| this.update_password(|o| o.length = o.length.saturating_add_signed(d), cx),
+                    |this, d, cx| {
+                        let current = this.policy.password(&this.password).length;
+                        this.update_password(|o| o.length = current.saturating_add_signed(d), cx)
+                    },
                 )
                 .child(div().flex_1())
                 .children([16usize, 24, 32].map(|n| {
                     btn(SharedString::from(format!("len-{n}")))
                         .small()
                         .label(n.to_string())
+                        .disabled(n < min)
                         .when(n == length, |b| b.primary())
                         .when(n != length, |b| b.ghost())
                         .on_click(
@@ -241,18 +265,30 @@ impl GeneratorPanel {
                     .grid()
                     .grid_cols(2)
                     .gap_3()
-                    .child(Self::checkbox("upper", "A–Z", o.uppercase, cx, |t, v, cx| {
-                        t.update_password(|o| o.uppercase = v, cx)
-                    }))
-                    .child(Self::checkbox("lower", "a–z", o.lowercase, cx, |t, v, cx| {
-                        t.update_password(|o| o.lowercase = v, cx)
-                    }))
-                    .child(Self::checkbox("digits", "0–9", o.digits, cx, |t, v, cx| {
-                        t.update_password(|o| o.digits = v, cx)
-                    }))
-                    .child(Self::checkbox("symbols", "!@#$%^&*", o.symbols, cx, |t, v, cx| {
-                        t.update_password(|o| o.symbols = v, cx)
-                    }))
+                    .child(
+                        Self::checkbox("upper", "A–Z", o.uppercase, cx, |t, v, cx| {
+                            t.update_password(|o| o.uppercase = v, cx)
+                        })
+                        .disabled(p.uppercase),
+                    )
+                    .child(
+                        Self::checkbox("lower", "a–z", o.lowercase, cx, |t, v, cx| {
+                            t.update_password(|o| o.lowercase = v, cx)
+                        })
+                        .disabled(p.lowercase),
+                    )
+                    .child(
+                        Self::checkbox("digits", "0–9", o.digits, cx, |t, v, cx| {
+                            t.update_password(|o| o.digits = v, cx)
+                        })
+                        .disabled(force_digits),
+                    )
+                    .child(
+                        Self::checkbox("symbols", "!@#$%^&*", o.symbols, cx, |t, v, cx| {
+                            t.update_password(|o| o.symbols = v, cx)
+                        })
+                        .disabled(force_symbols),
+                    )
                     .child(Self::checkbox(
                         "ambiguous",
                         "Avoid look-alikes (l, 1, O, 0)",
@@ -264,7 +300,8 @@ impl GeneratorPanel {
     }
 
     fn render_passphrase_options(&self, cx: &mut Context<Self>) -> Div {
-        let words = self.passphrase.words;
+        let o = self.policy.passphrase(&self.passphrase);
+        let words = o.words;
         let muted = cx.theme().muted_foreground;
         v_flex()
             .gap_4()
@@ -272,10 +309,13 @@ impl GeneratorPanel {
                 Self::stepper(
                     "words",
                     format!("{words} words"),
-                    words > MIN_WORDS,
+                    words > MIN_WORDS.max(self.policy.min_words),
                     words < MAX_WORDS,
                     cx,
-                    |this, d, cx| this.update_passphrase(|o| o.words = o.words.saturating_add_signed(d), cx),
+                    |this, d, cx| {
+                        let current = this.policy.passphrase(&this.passphrase).words;
+                        this.update_passphrase(|o| o.words = current.saturating_add_signed(d), cx)
+                    },
                 )
                 .child(div().flex_1())
                 .child(
@@ -291,16 +331,18 @@ impl GeneratorPanel {
                     .grid()
                     .grid_cols(2)
                     .gap_3()
-                    .child(Self::checkbox("capitalize", "Capitalize", self.passphrase.capitalize, cx, |t, v, cx| {
-                        t.update_passphrase(|o| o.capitalize = v, cx)
-                    }))
-                    .child(Self::checkbox(
-                        "number",
-                        "Include a number",
-                        self.passphrase.include_number,
-                        cx,
-                        |t, v, cx| t.update_passphrase(|o| o.include_number = v, cx),
-                    )),
+                    .child(
+                        Self::checkbox("capitalize", "Capitalize", o.capitalize, cx, |t, v, cx| {
+                            t.update_passphrase(|o| o.capitalize = v, cx)
+                        })
+                        .disabled(self.policy.capitalize),
+                    )
+                    .child(
+                        Self::checkbox("number", "Include a number", o.include_number, cx, |t, v, cx| {
+                            t.update_passphrase(|o| o.include_number = v, cx)
+                        })
+                        .disabled(self.policy.include_number),
+                    ),
             )
     }
 
@@ -376,10 +418,20 @@ impl Render for GeneratorPanel {
                 btn(SharedString::from(format!("mode-{label}")))
                     .small()
                     .label(label)
+                    .disabled(!self.mode_allowed(m))
                     .when(m == mode, |b| b.primary())
                     .when(m != mode, |b| b.ghost())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_mode(m, cx)))
             })))
+            .when(self.policy != GeneratorPolicy::default() && mode != Mode::Username, |el| {
+                el.child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Your organization's policy sets some of these options."),
+                )
+            })
             .child(
                 h_flex()
                     .gap_2()

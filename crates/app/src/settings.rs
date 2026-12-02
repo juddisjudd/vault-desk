@@ -41,7 +41,7 @@ pub enum SettingsEvent {
     Logout,
     SyncNow,
     SaveConnection(Vec<Header>),
-    Export { format: ExportFormat, file_password: Option<String>, master_password: String },
+    Export { source: Option<String>, format: ExportFormat, file_password: Option<String>, master_password: String },
     ImportPick,
     ImportPassword(String),
     ImportConfirm,
@@ -83,6 +83,8 @@ pub struct SettingsPage {
     error: Option<SharedString>,
     focus: FocusHandle,
     export_ui: ExportUi,
+    export_sources: Vec<(Option<String>, SharedString)>,
+    export_source: usize,
     export_format: ExportFormat,
     export_password: Entity<InputState>,
     export_confirm: Entity<InputState>,
@@ -155,6 +157,8 @@ impl SettingsPage {
             error: None,
             focus,
             export_ui: ExportUi::Closed,
+            export_sources: vec![(None, "My vault".into())],
+            export_source: 0,
             export_format: ExportFormat::EncryptedJson,
             export_password,
             export_confirm,
@@ -169,6 +173,13 @@ impl SettingsPage {
             _fetch: fetch,
             _updater_sub: updater_sub,
         }
+    }
+
+    pub fn set_export_sources(&mut self, sources: Vec<(Option<String>, SharedString)>, cx: &mut Context<Self>) {
+        let current = self.export_sources.get(self.export_source).map(|(id, _)| id.clone());
+        self.export_source = current.and_then(|id| sources.iter().position(|(s, _)| *s == id)).unwrap_or(0);
+        self.export_sources = sources;
+        cx.notify();
     }
 
     pub fn set_quick_unlock(&mut self, pin: Option<bool>, hello: bool, cx: &mut Context<Self>) {
@@ -343,17 +354,31 @@ impl SettingsPage {
             cx.notify();
             return;
         }
+        let Some((source, _)) = self.export_sources.get(self.export_source) else { return };
+        let source = source.clone();
         self.export_ui = ExportUi::Working;
         cx.notify();
-        cx.emit(SettingsEvent::Export { format: self.export_format, file_password, master_password: master });
+        cx.emit(SettingsEvent::Export { source, format: self.export_format, file_password, master_password: master });
     }
 
     fn render_export(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let open = matches!(self.export_ui, ExportUi::Open | ExportUi::Working | ExportUi::Error(_));
+        let none = self.export_sources.is_empty();
+        let open = !none && matches!(self.export_ui, ExportUi::Open | ExportUi::Working | ExportUi::Error(_));
+        let personal = self.export_sources.iter().any(|(id, _)| id.is_none());
         let detail: SharedString = match &self.export_ui {
             ExportUi::Done(msg) => msg.clone(),
-            _ => "Your personal items. Organization items are not included.".into(),
+            _ if none => "Your organization's policy turns off exporting your vault.".into(),
+            _ if !open && self.export_sources.len() > 1 && personal => {
+                "Your personal items, or all items in an organization.".into()
+            }
+            _ if !open && !personal => {
+                "All items in an organization. Your organization's policy turns off exporting your own items.".into()
+            }
+            _ => match self.export_sources.get(self.export_source) {
+                Some((Some(_), name)) => format!("All items in {name}.").into(),
+                _ => "Your personal items. Organization items are not included.".into(),
+            },
         };
         let header = h_flex()
             .gap_4()
@@ -374,7 +399,7 @@ impl SettingsPage {
                     .ghost()
                     .small()
                     .label(if open { "Cancel" } else { "Export…" })
-                    .disabled(self.export_ui == ExportUi::Working)
+                    .disabled(none || self.export_ui == ExportUi::Working)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.export_ui = if open { ExportUi::Closed } else { ExportUi::Open };
                         cx.notify();
@@ -383,6 +408,24 @@ impl SettingsPage {
         if !open {
             return v_flex().px_4().py_3().child(header).into_any_element();
         }
+        let picked = self.export_source;
+        let sources = (self.export_sources.len() > 1).then(|| {
+            h_flex().gap_1().flex_wrap().children(self.export_sources.iter().enumerate().map(|(i, (_, name))| {
+                btn(SharedString::from(format!("source-{i}")))
+                    .small()
+                    .icon(icon(if i == 0 && self.export_sources[0].0.is_none() { Ico::Vault } else { Ico::Building2 }))
+                    .label(name.clone())
+                    .when(i == picked, |b| b.primary())
+                    .when(i != picked, |b| b.ghost())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.export_source = i;
+                        if matches!(this.export_ui, ExportUi::Error(_)) {
+                            this.export_ui = ExportUi::Open;
+                        }
+                        cx.notify();
+                    }))
+            }))
+        });
         let format = self.export_format;
         let formats = h_flex().gap_1().children(FORMAT_CHOICES.iter().enumerate().map(|(i, &(value, label))| {
             let active = value == format;
@@ -411,6 +454,7 @@ impl SettingsPage {
             .py_3()
             .gap_3()
             .child(header)
+            .children(sources)
             .child(formats)
             .when(format == ExportFormat::EncryptedJson, |el| {
                 el.child(field(&self.export_password).aria_label("File password").mask_toggle())
@@ -819,13 +863,22 @@ impl SettingsPage {
                 ]
             }
             Section::Security => {
-                let lock = segmented("lock", &LOCK_CHOICES, settings.auto_lock_minutes, cx, |v, _, cx| {
+                let policies = state::policies(cx).clone();
+                let lock_choices: Vec<(u32, &str)> = match policies.max_vault_timeout {
+                    Some(max) => LOCK_CHOICES.into_iter().filter(|&(v, _)| v != 0 && v <= max).collect(),
+                    None => LOCK_CHOICES.to_vec(),
+                };
+                let lock_minutes = policies.lock_minutes(settings.auto_lock_minutes);
+                let lock = segmented("lock", &lock_choices, lock_minutes, cx, |v, _, cx| {
                     state::update_settings(cx, |s| s.auto_lock_minutes = v)
                 });
+                let lock_detail = policies
+                    .max_vault_timeout
+                    .map(|max| format!("Your organization allows at most {max} minutes.").into());
                 let clip = segmented("clip", &CLIPBOARD_CHOICES, settings.clipboard_clear_seconds, cx, |v, _, cx| {
                     state::update_settings(cx, |s| s.clipboard_clear_seconds = v)
                 });
-                let mut rows = vec![row("Lock after inactivity", None, lock, cx)];
+                let mut rows = vec![row("Lock after inactivity", lock_detail, lock, cx)];
                 if platform::NATIVE_HOOKS {
                     let system =
                         Self::toggle("lock-with-system", settings.lock_with_system, false, cx, |_, v, _, cx| {
@@ -833,20 +886,20 @@ impl SettingsPage {
                         });
                     rows.push(row("Lock when Windows locks or sleeps", None, system, cx));
                 }
-                let pin = Self::toggle("pin-unlock", self.pin.is_some(), false, cx, |this, on, window, cx| {
+                let pin_blocked = policies.disable_pin_unlock && self.pin.is_none();
+                let pin = Self::toggle("pin-unlock", self.pin.is_some(), pin_blocked, cx, |this, on, window, cx| {
                     if on {
                         this.open_pin_dialog(window, cx);
                     } else {
                         cx.emit(SettingsEvent::DisablePin);
                     }
                 });
-                let pin_detail = self.pin.map(|ask_on_start| {
-                    if ask_on_start {
-                        "Asks for your master password when VaultDesk starts.".into()
-                    } else {
-                        "Also works after VaultDesk restarts.".into()
-                    }
-                });
+                let pin_detail = match self.pin {
+                    _ if policies.disable_pin_unlock => Some("Your organization turned off PIN unlock.".into()),
+                    Some(true) => Some("Asks for your master password when VaultDesk starts.".into()),
+                    Some(false) => Some("Also works after VaultDesk restarts.".into()),
+                    None => None,
+                };
                 rows.push(row("Unlock with PIN", pin_detail, pin, cx));
                 if quick_unlock::hello_supported(cx) || self.hello {
                     let hello = Self::toggle("hello-unlock", self.hello, self.hello_busy, cx, |_, on, _, cx| {

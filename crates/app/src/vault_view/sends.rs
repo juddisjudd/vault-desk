@@ -58,6 +58,11 @@ impl VaultView {
     }
 
     fn open_send_editor(&mut self, kind: SendKind, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.vault.policies.disable_send {
+            let message = "Your organization turned off creating and editing Sends. You can still delete them.";
+            window.push_notification(Notification::warning(message), cx);
+            return;
+        }
         let existing = id.as_deref().and_then(|id| self.session.vault.send(id)).cloned();
         let form = cx.new(|cx| SendForm::new(kind, existing.as_ref(), window, cx));
         self._subscriptions.push(cx.subscribe_in(

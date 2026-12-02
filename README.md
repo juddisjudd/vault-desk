@@ -30,6 +30,9 @@ VaultDesk updates itself. When a new version is out, a dot appears on the settin
 
 - Logs in with your master password (PBKDF2 or Argon2id), with your organization's single sign-on (SSO), or by approving the login on another device. Two-step login works with an authenticator app, an email code, a YubiKey, a security key (FIDO2/WebAuthn) or Duo.
 - Shows, searches, creates, clones, edits and deletes logins, cards, identities, secure notes and SSH keys, with folders, collections, favorites, archive and trash.
+- Works with organizations: creates items in an organization's collections, moves personal items into an organization, and changes which collections an item is in.
+- Selects several items with Ctrl+click or Shift+click, then moves, archives, trashes, restores or deletes them together.
+- Follows your organization's policies. See [Organization policies](#organization-policies).
 - Shows live verification codes (TOTP) and keeps password history.
 - Attaches files to items. Files are encrypted on your computer before they upload, up to 500 MB each.
 - Shares text or a file through a Send: a link that stops working on a date you choose, after a number of opens, or when you turn it off. A Send can also need a password.
@@ -108,7 +111,23 @@ Both are in **Settings → Import & export**.
 | Export | Encrypted JSON (password protected, the default), JSON, CSV (logins and notes only) |
 | Import | Bitwarden JSON (plain, password protected or account restricted), Bitwarden CSV, password CSVs from Chrome, Edge, Brave or Firefox |
 
-Export asks for your master password. It includes your personal items, not organization items. Import shows what it found before it uploads anything, then sends it all in one request.
+Export asks for your master password. **My vault** exports your personal items. Owners, admins and members whose role allows it can also export all items of an organization, with their collections. Import shows what it found before it uploads anything, then sends it all in one request.
+
+## Organization policies
+
+VaultDesk applies these policies the way the official apps do:
+
+| Policy | Effect in VaultDesk |
+| --- | --- |
+| Password generator | Sets the generator's type, minimum length and required characters |
+| Remove individual vault | New items must go into an organization |
+| Remove Send, Send options | Turns off creating and editing Sends, or hiding your email in them |
+| Maximum vault timeout | Caps **Lock after inactivity** |
+| Remove personal vault export | Turns off exporting **My vault** |
+| Remove unlock with PIN | Turns off PIN unlock and removes a PIN you set |
+| Restricted item types | Turns off creating cards |
+
+As in Bitwarden, owners and admins are exempt from some policies. Vaultwarden does not offer the maximum vault timeout or personal vault export policies.
 
 ## Where your data lives
 
@@ -126,8 +145,8 @@ The uninstaller asks whether to delete this data. To delete it yourself, run `va
 ## Not supported yet
 
 - Approving login requests from other devices (VaultDesk can send them, not approve them)
-- Creating items inside organizations
 - Items in Bitwarden's newer "blob" format (accounts on V2 encryption)
+- Managing an organization (members, groups, collections, policies). Use the web vault for that.
 
 ## Build from source
 

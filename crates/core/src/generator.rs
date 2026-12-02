@@ -12,11 +12,24 @@ pub struct PasswordOptions {
     pub digits: bool,
     pub symbols: bool,
     pub avoid_ambiguous: bool,
+    #[serde(skip)]
+    pub min_digits: usize,
+    #[serde(skip)]
+    pub min_symbols: usize,
 }
 
 impl Default for PasswordOptions {
     fn default() -> Self {
-        Self { length: 20, uppercase: true, lowercase: true, digits: true, symbols: true, avoid_ambiguous: false }
+        Self {
+            length: 20,
+            uppercase: true,
+            lowercase: true,
+            digits: true,
+            symbols: true,
+            avoid_ambiguous: false,
+            min_digits: 0,
+            min_symbols: 0,
+        }
     }
 }
 
@@ -30,19 +43,29 @@ pub const MIN_LENGTH: usize = 5;
 pub const MAX_LENGTH: usize = 128;
 
 pub fn generate_password(options: &PasswordOptions) -> String {
-    let mut sets: Vec<Vec<char>> =
-        [(options.uppercase, UPPER), (options.lowercase, LOWER), (options.digits, DIGITS), (options.symbols, SYMBOLS)]
-            .into_iter()
-            .filter(|(on, _)| *on)
-            .map(|(_, chars)| chars.chars().filter(|c| !(options.avoid_ambiguous && AMBIGUOUS.contains(*c))).collect())
-            .collect();
+    let mut sets: Vec<(Vec<char>, usize)> = [
+        (options.uppercase, UPPER, 1),
+        (options.lowercase, LOWER, 1),
+        (options.digits, DIGITS, options.min_digits.max(1)),
+        (options.symbols, SYMBOLS, options.min_symbols.max(1)),
+    ]
+    .into_iter()
+    .filter(|(on, _, _)| *on)
+    .map(|(_, chars, min)| {
+        (chars.chars().filter(|c| !(options.avoid_ambiguous && AMBIGUOUS.contains(*c))).collect(), min)
+    })
+    .collect();
     if sets.is_empty() {
-        sets.push(LOWER.chars().collect());
+        sets.push((LOWER.chars().collect(), 1));
     }
-    let length = options.length.clamp(MIN_LENGTH.max(sets.len()), MAX_LENGTH);
-    let all: Vec<char> = sets.iter().flatten().copied().collect();
+    let required: usize = sets.iter().map(|(_, min)| min).sum();
+    let length = options.length.clamp(MIN_LENGTH.max(required), MAX_LENGTH.max(required));
+    let all: Vec<char> = sets.iter().flat_map(|(set, _)| set).copied().collect();
     let mut rng = rand::rng();
-    let mut out: Vec<char> = sets.iter().map(|set| set[rng.random_range(0..set.len())]).collect();
+    let mut out: Vec<char> = Vec::with_capacity(length);
+    for (set, min) in &sets {
+        out.extend((0..*min).map(|_| set[rng.random_range(0..set.len())]));
+    }
     while out.len() < length {
         out.push(all[rng.random_range(0..all.len())]);
     }
@@ -167,6 +190,16 @@ mod tests {
             assert!(p.chars().any(|c| c.is_ascii_lowercase()));
             assert!(p.chars().any(|c| c.is_ascii_digit()));
             assert!(p.chars().all(|c| c.is_ascii_alphanumeric()));
+        }
+    }
+
+    #[test]
+    fn meets_minimum_counts() {
+        let opts = PasswordOptions { length: 8, min_digits: 4, min_symbols: 3, ..Default::default() };
+        for _ in 0..50 {
+            let p = generate_password(&opts);
+            assert!(p.chars().filter(char::is_ascii_digit).count() >= 4);
+            assert!(p.chars().filter(|c| SYMBOLS.contains(*c)).count() >= 3);
         }
     }
 

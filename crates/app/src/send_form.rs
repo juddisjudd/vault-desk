@@ -208,7 +208,7 @@ impl SendForm {
         draft.text = self.text.read(cx).value().to_string();
         draft.notes = self.notes.read(cx).value().to_string();
         draft.hidden = self.hidden;
-        draft.hide_email = self.hide_email;
+        draft.hide_email = self.hide_email && !crate::state::policies(cx).disable_hide_email;
         draft.disabled = self.disabled;
         let password = self.password.read(cx).value().to_string();
         draft.password = (!password.is_empty()).then_some(password);
@@ -311,7 +311,7 @@ impl SendForm {
         checked: bool,
         set: fn(&mut Self, bool),
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Checkbox {
         Checkbox::new(id).cursor_pointer().label(label).checked(checked).on_click(cx.listener(
             move |this, checked: &bool, _, cx| {
                 set(this, *checked);
@@ -329,6 +329,7 @@ impl Render for SendForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let kind = self.base.kind;
+        let hide_email_blocked = crate::state::policies(cx).disable_hide_email;
         let usage: SharedString = match self.access_count {
             _ if self.is_new => "".into(),
             0 => "Not opened yet.".into(),
@@ -427,13 +428,16 @@ impl Render for SendForm {
                         .child(
                             v_flex()
                                 .gap_2()
-                                .child(Self::checkbox(
-                                    "send-hide-email",
-                                    "Hide my email address from recipients",
-                                    self.hide_email,
-                                    |this, v| this.hide_email = v,
-                                    cx,
-                                ))
+                                .child(
+                                    Self::checkbox(
+                                        "send-hide-email",
+                                        "Hide my email address from recipients",
+                                        self.hide_email && !hide_email_blocked,
+                                        |this, v| this.hide_email = v,
+                                        cx,
+                                    )
+                                    .disabled(hide_email_blocked),
+                                )
                                 .child(Self::checkbox(
                                     "send-disabled",
                                     "Turn off this Send so no one can open it",

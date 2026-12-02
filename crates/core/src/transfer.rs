@@ -9,7 +9,8 @@ use crate::crypto::{KdfParams, derive_password_key};
 use crate::error::{Error, Result};
 use crate::json::str_field;
 use crate::vault::{
-    CustomField, CustomFieldKind, ItemDraft, ItemKind, PasswordHistoryEntry, UriEntry, Vault, VaultItem,
+    Collection, CustomField, CustomFieldKind, Folder, ItemDraft, ItemKind, PasswordHistoryEntry, UriEntry, Vault,
+    VaultItem,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,19 +45,57 @@ pub enum Parsed {
     NeedsPassword,
 }
 
-fn exportable(vault: &Vault) -> impl Iterator<Item = &VaultItem> {
-    vault.items.iter().filter(|i| i.org_id.is_none() && !i.deleted && !i.decrypt_failed)
+pub struct ExportSet {
+    org_id: Option<String>,
+    folders: Vec<Folder>,
+    collections: Vec<Collection>,
+    items: Vec<VaultItem>,
+    pub skipped: usize,
+}
+
+impl ExportSet {
+    pub fn personal(vault: &Vault) -> Self {
+        let items = vault.items.iter().filter(|i| i.org_id.is_none() && !i.deleted && !i.decrypt_failed);
+        Self {
+            org_id: None,
+            folders: vault.folders.clone(),
+            collections: Vec::new(),
+            items: items.cloned().collect(),
+            skipped: 0,
+        }
+    }
+
+    pub fn organization(vault: &Vault, org_id: &str, response: &Value) -> Result<Self> {
+        let list = |key: &str| -> Vec<Value> {
+            let v = response.get(key);
+            v.and_then(|v| v.get("data")).or(v).and_then(Value::as_array).cloned().unwrap_or_default()
+        };
+        let (collections, items) = vault.decrypt_org_listing(org_id, &list("collections"), &list("ciphers"))?;
+        let total = items.len();
+        let items: Vec<VaultItem> = items.into_iter().filter(|i| !i.deleted && !i.decrypt_failed).collect();
+        let failed = total - items.len();
+        Ok(Self { org_id: Some(org_id.into()), folders: Vec::new(), collections, items, skipped: failed })
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
 }
 
 fn opt(s: &str) -> Value {
     if s.is_empty() { Value::Null } else { Value::String(s.to_string()) }
 }
 
-fn item_to_json(item: &VaultItem) -> Value {
+fn item_to_json(item: &VaultItem, org_id: Option<&str>) -> Value {
     let mut obj = Map::new();
     obj.insert("id".into(), json!(item.id));
-    obj.insert("organizationId".into(), Value::Null);
-    obj.insert("folderId".into(), item.folder_id.clone().map_or(Value::Null, Value::String));
+    obj.insert("organizationId".into(), json!(org_id));
+    let folder = if org_id.is_some() { None } else { item.folder_id.clone() };
+    obj.insert("folderId".into(), folder.map_or(Value::Null, Value::String));
     obj.insert("type".into(), json!(item.kind.code()));
     obj.insert("reprompt".into(), json!(if item.reprompt { 1 } else { 0 }));
     obj.insert("name".into(), json!(item.name));
@@ -91,7 +130,7 @@ fn item_to_json(item: &VaultItem) -> Value {
     obj.insert("passwordHistory".into(), if history.is_empty() { Value::Null } else { Value::Array(history) });
     obj.insert("revisionDate".into(), opt(&item.revision_date));
     obj.insert("deletedDate".into(), Value::Null);
-    obj.insert("collectionIds".into(), Value::Null);
+    obj.insert("collectionIds".into(), if org_id.is_some() { json!(item.collection_ids) } else { Value::Null });
     Value::Object(obj)
 }
 
@@ -113,18 +152,35 @@ fn custom_kind(code: u64) -> CustomFieldKind {
     }
 }
 
-pub fn export_json_value(vault: &Vault) -> Value {
-    let folders: Vec<Value> = vault.folders.iter().map(|f| json!({ "id": f.id, "name": f.name })).collect();
-    let items: Vec<Value> = exportable(vault).map(item_to_json).collect();
-    json!({ "encrypted": false, "folders": folders, "items": items })
+pub fn export_json_value(set: &ExportSet) -> Value {
+    let org_id = set.org_id.as_deref();
+    let items: Vec<Value> = set.items.iter().map(|i| item_to_json(i, org_id)).collect();
+    match org_id {
+        Some(org_id) => {
+            let collections: Vec<Value> = set
+                .collections
+                .iter()
+                .map(|c| json!({ "id": c.id, "organizationId": org_id, "name": c.name, "externalId": null }))
+                .collect();
+            json!({ "encrypted": false, "collections": collections, "items": items })
+        }
+        None => {
+            let folders: Vec<Value> = set.folders.iter().map(|f| json!({ "id": f.id, "name": f.name })).collect();
+            json!({ "encrypted": false, "folders": folders, "items": items })
+        }
+    }
 }
 
-pub fn export_csv(vault: &Vault) -> Result<String> {
+pub fn export_csv(set: &ExportSet) -> Result<String> {
     let mut w = csv::Writer::from_writer(Vec::new());
     let csv_err = |e: csv::Error| Error::Storage(e.to_string());
-    w.write_record([
-        "folder",
-        "favorite",
+    let org = set.org_id.is_some();
+    let place = if org { "collections" } else { "folder" };
+    let mut header = vec![place];
+    if !org {
+        header.push("favorite");
+    }
+    header.extend([
         "type",
         "name",
         "notes",
@@ -134,27 +190,37 @@ pub fn export_csv(vault: &Vault) -> Result<String> {
         "login_username",
         "login_password",
         "login_totp",
-    ])
-    .map_err(csv_err)?;
-    for item in exportable(vault).filter(|i| matches!(i.kind, ItemKind::Login | ItemKind::SecureNote)) {
-        let folder = item.folder_id.as_deref().and_then(|id| vault.folder_name(id)).unwrap_or("");
+    ]);
+    w.write_record(&header).map_err(csv_err)?;
+    for item in set.items.iter().filter(|i| matches!(i.kind, ItemKind::Login | ItemKind::SecureNote)) {
+        let place = if org {
+            let names = item.collection_ids.iter().filter_map(|id| set.collections.iter().find(|c| &c.id == id));
+            names.map(|c| c.name.as_str()).collect::<Vec<_>>().join(",")
+        } else {
+            let folder = item.folder_id.as_deref().and_then(|id| set.folders.iter().find(|f| f.id == id));
+            folder.map(|f| f.name.clone()).unwrap_or_default()
+        };
         let fields: Vec<String> = item.fields.iter().map(|f| format!("{}: {}", f.name, f.value)).collect();
         let uris: Vec<&str> = item.uris.iter().map(|u| u.uri.as_str()).collect();
         let login = item.kind == ItemKind::Login;
-        w.write_record([
-            folder,
-            if item.favorite { "1" } else { "" },
+        let fields = fields.join("\n");
+        let uris = uris.join(",");
+        let mut record = vec![place.as_str()];
+        if !org {
+            record.push(if item.favorite { "1" } else { "" });
+        }
+        record.extend([
             if login { "login" } else { "note" },
             &item.name,
             &item.notes,
-            &fields.join("\n"),
+            &fields,
             if item.reprompt { "1" } else { "0" },
-            &uris.join(","),
+            &uris,
             if login { item.value("username") } else { "" },
             if login { item.value("password") } else { "" },
             if login { item.value("totp") } else { "" },
-        ])
-        .map_err(csv_err)?;
+        ]);
+        w.write_record(&record).map_err(csv_err)?;
     }
     let bytes = w.into_inner().map_err(|e| Error::Storage(e.to_string()))?;
     String::from_utf8(bytes).map_err(|e| Error::Storage(e.to_string()))
@@ -179,15 +245,15 @@ pub fn encrypt_export(plain_json: &str, password: &str, kdf: &KdfParams) -> Resu
     Ok(serde_json::to_string_pretty(&file)?)
 }
 
-pub fn export(vault: &Vault, format: ExportFormat, file_password: Option<&str>, kdf: &KdfParams) -> Result<String> {
+pub fn export(set: &ExportSet, format: ExportFormat, file_password: Option<&str>, kdf: &KdfParams) -> Result<String> {
     match format {
-        ExportFormat::Csv => export_csv(vault),
-        ExportFormat::Json => Ok(serde_json::to_string_pretty(&export_json_value(vault))?),
+        ExportFormat::Csv => export_csv(set),
+        ExportFormat::Json => Ok(serde_json::to_string_pretty(&export_json_value(set))?),
         ExportFormat::EncryptedJson => {
             let password = file_password
                 .filter(|p| !p.is_empty())
                 .ok_or_else(|| Error::Protocol("Choose a password for the encrypted export.".into()))?;
-            encrypt_export(&serde_json::to_string(&export_json_value(vault))?, password, kdf)
+            encrypt_export(&serde_json::to_string(&export_json_value(set))?, password, kdf)
         }
     }
 }
@@ -484,7 +550,7 @@ mod tests {
     #[test]
     fn json_roundtrip_keeps_fields_and_skips_trash() {
         let (_, v) = vault();
-        let text = export(&v, ExportFormat::Json, None, &KdfParams::default()).unwrap();
+        let text = export(&ExportSet::personal(&v), ExportFormat::Json, None, &KdfParams::default()).unwrap();
         let bundle = ready(parse(&text, None, &v).unwrap());
         assert_eq!(bundle.items.len(), 3);
         assert_eq!(bundle.folders, vec!["Work".to_string()]);
@@ -502,7 +568,7 @@ mod tests {
     fn encrypted_export_needs_the_right_password() {
         let (_, v) = vault();
         let kdf = KdfParams { kdf: KdfParams::PBKDF2, iterations: 5_000, memory: None, parallelism: None };
-        let text = export(&v, ExportFormat::EncryptedJson, Some("file-pw"), &kdf).unwrap();
+        let text = export(&ExportSet::personal(&v), ExportFormat::EncryptedJson, Some("file-pw"), &kdf).unwrap();
         assert!(!text.contains("pw-1"));
         assert!(matches!(parse(&text, None, &v).unwrap(), Parsed::NeedsPassword));
         assert!(matches!(parse(&text, Some("nope"), &v), Err(Error::WrongPassword)));
@@ -510,9 +576,40 @@ mod tests {
     }
 
     #[test]
+    fn organization_export_lists_collections_not_folders() {
+        let (_, mut v) = vault();
+        let org_key = SymmetricKey::generate();
+        v.add_org_key("o1", org_key.clone());
+        let e = |s: &str| org_key.encrypt_str(s).unwrap();
+        let response = json!({
+            "collections": [ { "id": "col1", "organizationId": "o1", "name": e("Shared") } ],
+            "ciphers": [
+                { "id": "x1", "organizationId": "o1", "type": 1, "name": e("Router"), "folderId": "f1",
+                  "collectionIds": ["col1"], "login": { "username": e("admin"), "password": e("pw") } },
+                { "id": "x2", "organizationId": "o1", "type": 2, "name": e("Old"), "secureNote": { "type": 0 },
+                  "deletedDate": "2026-01-01T00:00:00Z" },
+                { "id": "x3", "organizationId": "o2", "type": 2, "name": "2.bad|bad|bad", "secureNote": { "type": 0 } }
+            ]
+        });
+        let set = ExportSet::organization(&v, "o1", &response).unwrap();
+        assert_eq!(set.len(), 1);
+        let json = export_json_value(&set);
+        assert!(json.get("folders").is_none());
+        assert_eq!(json["collections"][0]["name"], "Shared");
+        let item = &json["items"][0];
+        assert_eq!((item["organizationId"].as_str(), item["folderId"].as_str()), (Some("o1"), None));
+        assert_eq!(item["collectionIds"], json!(["col1"]));
+        assert_eq!(item["login"]["password"], "pw");
+        let csv = export_csv(&set).unwrap();
+        assert!(csv.starts_with("collections,type,name,"));
+        assert!(csv.contains("Shared,login,Router,"));
+        assert!(ExportSet::organization(&v, "o2", &response).is_err());
+    }
+
+    #[test]
     fn bitwarden_csv_roundtrip() {
         let (_, v) = vault();
-        let text = export(&v, ExportFormat::Csv, None, &KdfParams::default()).unwrap();
+        let text = export(&ExportSet::personal(&v), ExportFormat::Csv, None, &KdfParams::default()).unwrap();
         let bundle = ready(parse(&text, None, &v).unwrap());
         assert_eq!(bundle.items.len(), 2);
         let gh = bundle.items.iter().find(|i| i.draft.name == "GitHub").unwrap();
@@ -538,7 +635,7 @@ mod tests {
     #[test]
     fn import_request_reuses_existing_folders() {
         let (key, v) = vault();
-        let text = export(&v, ExportFormat::Json, None, &KdfParams::default()).unwrap();
+        let text = export(&ExportSet::personal(&v), ExportFormat::Json, None, &KdfParams::default()).unwrap();
         let bundle = ready(parse(&text, None, &v).unwrap());
         let req = build_import_request(&v, &bundle).unwrap();
         assert_eq!(req["folders"][0]["id"], "f1");

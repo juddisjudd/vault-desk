@@ -5,9 +5,10 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::crypto::{SymmetricKey, decrypt_org_key, decrypt_private_key};
+use crate::crypto::{EncString, SymmetricKey, decrypt_org_key, decrypt_private_key};
 use crate::error::{Error, Result};
 use crate::json::str_field;
+use crate::policy::Policies;
 use crate::sends::SendItem;
 
 const PASSWORD_HISTORY_LIMIT: usize = 5;
@@ -298,10 +299,59 @@ pub struct Folder {
     pub name: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrgRole {
+    Owner,
+    Admin,
+    User,
+    Manager,
+    Custom,
+}
+
+impl OrgRole {
+    fn from_code(code: u64) -> Self {
+        match code {
+            0 => OrgRole::Owner,
+            1 => OrgRole::Admin,
+            3 => OrgRole::Manager,
+            4 => OrgRole::Custom,
+            _ => OrgRole::User,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Organization {
     pub id: String,
     pub name: String,
+    pub role: OrgRole,
+    pub can_export: bool,
+    pub can_manage_policies: bool,
+    pub edit_any_collection: bool,
+    pub use_policies: bool,
+}
+
+impl Organization {
+    fn from_profile(raw: &Value, id: String) -> Self {
+        let role = OrgRole::from_code(raw.get("type").and_then(Value::as_u64).unwrap_or(2));
+        let admin = matches!(role, OrgRole::Owner | OrgRole::Admin);
+        let permission =
+            |key: &str| raw.get("permissions").and_then(|p| p.get(key)).and_then(Value::as_bool).unwrap_or(false);
+        let use_policies = raw.get("usePolicies").and_then(Value::as_bool).unwrap_or(true);
+        Self {
+            id,
+            name: str_field(raw, "name").unwrap_or_default(),
+            role,
+            can_export: admin || permission("accessImportExport"),
+            can_manage_policies: (admin || permission("managePolicies")) && use_policies,
+            edit_any_collection: admin || permission("editAnyCollection"),
+            use_policies,
+        }
+    }
+
+    pub fn is_admin(&self) -> bool {
+        matches!(self.role, OrgRole::Owner | OrgRole::Admin)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,6 +359,14 @@ pub struct Collection {
     pub id: String,
     pub org_id: String,
     pub name: String,
+    pub read_only: bool,
+    pub manage: bool,
+}
+
+impl Collection {
+    pub fn can_add_items(&self) -> bool {
+        !self.read_only || self.manage
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -320,6 +378,8 @@ pub struct ItemDraft {
     pub favorite: bool,
     pub reprompt: bool,
     pub folder_id: Option<String>,
+    pub org_id: Option<String>,
+    pub collection_ids: Vec<String>,
     pub values: BTreeMap<String, String>,
     pub uris: Vec<UriEntry>,
     pub fields: Vec<CustomField>,
@@ -336,6 +396,8 @@ impl ItemDraft {
             favorite: false,
             reprompt: false,
             folder_id: None,
+            org_id: None,
+            collection_ids: Vec::new(),
             values: BTreeMap::new(),
             uris: Vec::new(),
             fields: Vec::new(),
@@ -352,6 +414,8 @@ impl ItemDraft {
             favorite: item.favorite,
             reprompt: item.reprompt,
             folder_id: item.folder_id.clone(),
+            org_id: item.org_id.clone(),
+            collection_ids: item.collection_ids.clone(),
             values: item.values.clone(),
             uris: item.uris.clone(),
             fields: item.fields.clone(),
@@ -380,10 +444,12 @@ pub struct Vault {
     pub collections: Vec<Collection>,
     pub items: Vec<VaultItem>,
     pub sends: Vec<SendItem>,
+    pub policies: Policies,
     pub supports_archive: bool,
     raw_profile: Value,
     raw_folders: HashMap<String, Value>,
     raw_collections: Vec<Value>,
+    raw_policies: Vec<Value>,
     raw_ciphers: HashMap<String, Value>,
     raw_sends: HashMap<String, Value>,
 }
@@ -419,7 +485,7 @@ impl Vault {
                             }
                             Err(e) => log::warn!("organization {id}: {e}"),
                         }
-                        organizations.push(Organization { id, name: str_field(org, "name").unwrap_or_default() });
+                        organizations.push(Organization::from_profile(org, id));
                     }
                 }
                 Some(Err(e)) => log::warn!("private key: {e}"),
@@ -427,6 +493,8 @@ impl Vault {
             }
         }
         sort_by_name(&mut organizations, |o| &o.name);
+        let raw_policies = sync.get("policies").and_then(Value::as_array).cloned().unwrap_or_default();
+        let policies = Policies::from_sync(&raw_policies, &organizations);
 
         let mut vault = Vault {
             user_key,
@@ -439,10 +507,12 @@ impl Vault {
             collections: Vec::new(),
             items: Vec::new(),
             sends: Vec::new(),
+            policies,
             supports_archive: false,
             raw_profile: profile.clone(),
             raw_folders: HashMap::new(),
             raw_collections: sync.get("collections").and_then(Value::as_array).cloned().unwrap_or_default(),
+            raw_policies,
             raw_ciphers: HashMap::new(),
             raw_sends: HashMap::new(),
         };
@@ -456,7 +526,9 @@ impl Vault {
                 (Some(key), Some(enc)) => key.decrypt_str(&enc).unwrap_or_else(|_| "[decryption failed]".into()),
                 _ => "[locked]".into(),
             };
-            vault.collections.push(Collection { id, org_id, name });
+            let flag = |key: &str| col.get(key).and_then(Value::as_bool).unwrap_or(false);
+            let (read_only, manage) = (flag("readOnly"), flag("manage"));
+            vault.collections.push(Collection { id, org_id, name, read_only, manage });
         }
         sort_by_name(&mut vault.collections, |c| &c.name);
 
@@ -488,7 +560,27 @@ impl Vault {
     }
 
     pub fn org_name(&self, id: &str) -> Option<&str> {
-        self.organizations.iter().find(|o| o.id == id).map(|o| o.name.as_str())
+        self.organization(id).map(|o| o.name.as_str())
+    }
+
+    pub fn organization(&self, id: &str) -> Option<&Organization> {
+        self.organizations.iter().find(|o| o.id == id)
+    }
+
+    pub fn has_org_key(&self, id: &str) -> bool {
+        self.org_keys.contains_key(id)
+    }
+
+    pub fn writable_collections(&self, org_id: &str) -> Vec<&Collection> {
+        let any = self.organization(org_id).is_some_and(|o| o.edit_any_collection);
+        self.collections.iter().filter(|c| c.org_id == org_id && (any || c.can_add_items())).collect()
+    }
+
+    pub fn item_owners(&self) -> Vec<&Organization> {
+        self.organizations
+            .iter()
+            .filter(|o| self.org_keys.contains_key(&o.id) && !self.writable_collections(&o.id).is_empty())
+            .collect()
     }
 
     fn container_key(&self, org_id: Option<&str>) -> Result<&SymmetricKey> {
@@ -643,6 +735,43 @@ impl Vault {
         self.decrypt_cipher(raw)
     }
 
+    #[cfg(test)]
+    pub(crate) fn add_org_key(&mut self, org_id: &str, key: SymmetricKey) {
+        self.org_keys.insert(org_id.into(), key);
+    }
+
+    pub fn decrypt_org_listing(
+        &self,
+        org_id: &str,
+        collections: &[Value],
+        ciphers: &[Value],
+    ) -> Result<(Vec<Collection>, Vec<VaultItem>)> {
+        let key = self.container_key(Some(org_id))?;
+        let mut cols: Vec<Collection> = collections
+            .iter()
+            .filter_map(|c| {
+                let name = str_field(c, "name")
+                    .map(|enc| key.decrypt_str(&enc).unwrap_or_else(|_| "[decryption failed]".into()))
+                    .unwrap_or_default();
+                Some(Collection {
+                    id: str_field(c, "id")?,
+                    org_id: org_id.into(),
+                    name,
+                    read_only: false,
+                    manage: false,
+                })
+            })
+            .collect();
+        sort_by_name(&mut cols, |c| &c.name);
+        let mut items: Vec<VaultItem> = ciphers
+            .iter()
+            .filter(|c| str_field(c, "organizationId").as_deref() == Some(org_id))
+            .filter_map(|c| self.decrypt_cipher(c))
+            .collect();
+        sort_by_name(&mut items, |i| &i.name);
+        Ok((cols, items))
+    }
+
     pub fn upsert_raw_cipher(&mut self, raw: Value) -> Option<String> {
         let id = str_field(&raw, "id")?;
         let item = self.decrypt_cipher(&raw)?;
@@ -679,6 +808,15 @@ impl Vault {
         }
     }
 
+    pub fn set_folder(&mut self, id: &str, folder_id: Option<&str>) {
+        if let Some(raw) = self.raw_ciphers.get_mut(id) {
+            raw["folderId"] = folder_id.map_or(Value::Null, |f| Value::String(f.into()));
+        }
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            item.folder_id = folder_id.map(String::from);
+        }
+    }
+
     pub fn remove_item(&mut self, id: &str) {
         self.items.retain(|i| i.id != id);
         self.raw_ciphers.remove(id);
@@ -702,6 +840,7 @@ impl Vault {
             "profile": self.raw_profile,
             "folders": self.raw_folders.values().collect::<Vec<_>>(),
             "collections": self.raw_collections,
+            "policies": self.raw_policies,
             "ciphers": self.raw_ciphers.values().collect::<Vec<_>>(),
             "sends": self.raw_sends.values().collect::<Vec<_>>(),
         })
@@ -766,7 +905,7 @@ impl Vault {
             Some(raw) => (self.cipher_key(raw)?, None),
             None => {
                 let cipher_key = SymmetricKey::generate();
-                let wrapped = self.user_key.encrypt_bytes(&cipher_key.to_bytes())?;
+                let wrapped = self.container_key(draft.org_id.as_deref())?.encrypt_bytes(&cipher_key.to_bytes())?;
                 (cipher_key, Some(wrapped))
             }
         };
@@ -795,7 +934,8 @@ impl Vault {
         body.insert("favorite".into(), json!(draft.favorite));
         body.insert("reprompt".into(), json!(if draft.reprompt { 1 } else { 0 }));
         body.insert("folderId".into(), draft.folder_id.clone().map_or(Value::Null, Value::String));
-        body.entry("organizationId").or_insert(Value::Null);
+        let new_owner = if existing.is_none() { draft.org_id.clone() } else { None };
+        body.entry("organizationId").or_insert(new_owner.map_or(Value::Null, Value::String));
 
         let section_name = draft.kind.section();
         let mut section = body.get(section_name).and_then(Value::as_object).cloned().unwrap_or_default();
@@ -861,6 +1001,81 @@ impl Vault {
 
         Ok(Value::Object(body))
     }
+
+    pub fn build_share_request(&self, item_id: &str, org_id: &str) -> Result<Value> {
+        let raw = self.raw_cipher(item_id)?;
+        if raw.get("data").is_some_and(|d| !d.is_null()) {
+            return Err(Error::Crypto(
+                "this item uses a newer encryption format that VaultDesk cannot move yet".into(),
+            ));
+        }
+        if str_field(raw, "organizationId").is_some() {
+            return Err(Error::Protocol("This item already belongs to an organization.".into()));
+        }
+        let org_key = self.container_key(Some(org_id))?;
+        let mut body = Map::new();
+        for k in ["id", "type", "folderId", "favorite", "reprompt", "archivedDate"] {
+            body.insert(k.into(), raw.get(k).cloned().unwrap_or(Value::Null));
+        }
+        for k in CONTENT_FIELDS {
+            if let Some(v) = raw.get(k).filter(|v| !v.is_null()) {
+                body.insert(k.into(), v.clone());
+            }
+        }
+        let item_key = match str_field(raw, "key") {
+            Some(enc) => self.user_key.decrypt_key(&enc)?,
+            None => {
+                let new_key = SymmetricKey::generate();
+                for k in CONTENT_FIELDS {
+                    if let Some(v) = body.get_mut(k) {
+                        rekey(v, &self.user_key, &new_key)?;
+                    }
+                }
+                let mut attachments = Map::new();
+                for a in raw.get("attachments").and_then(Value::as_array).into_iter().flatten() {
+                    let (Some(id), Some(mut key), Some(mut file_name)) =
+                        (str_field(a, "id"), a.get("key").cloned(), a.get("fileName").cloned())
+                    else {
+                        return Err(Error::Unsupported(
+                            "A file on this item uses an old format. Download it, delete it from the item, move the item, then attach the file again."
+                                .into(),
+                        ));
+                    };
+                    rekey(&mut key, &self.user_key, &new_key)?;
+                    rekey(&mut file_name, &self.user_key, &new_key)?;
+                    attachments.insert(id, json!({ "fileName": file_name, "key": key }));
+                }
+                if !attachments.is_empty() {
+                    body.insert("attachments2".into(), Value::Object(attachments));
+                }
+                new_key
+            }
+        };
+        body.insert("key".into(), Value::String(org_key.encrypt_bytes(&item_key.to_bytes())?));
+        body.insert("organizationId".into(), Value::String(org_id.into()));
+        body.insert("lastKnownRevisionDate".into(), raw.get("revisionDate").cloned().unwrap_or(Value::Null));
+        if !self.user_id.is_empty() {
+            body.insert("encryptedFor".into(), Value::String(self.user_id.clone()));
+        }
+        Ok(Value::Object(body))
+    }
+}
+
+const CONTENT_FIELDS: [&str; 9] =
+    ["name", "notes", "login", "card", "identity", "secureNote", "sshKey", "fields", "passwordHistory"];
+
+fn rekey(value: &mut Value, from: &SymmetricKey, to: &SymmetricKey) -> Result<()> {
+    match value {
+        Value::String(s) => {
+            if let Some(enc) = EncString::parse(s).ok().filter(|e| e.kind == 2) {
+                *s = to.encrypt_bytes(&zeroize::Zeroizing::new(enc.decrypt_bytes(from)?))?;
+            }
+        }
+        Value::Array(items) => items.iter_mut().try_for_each(|v| rekey(v, from, to))?,
+        Value::Object(map) => map.values_mut().try_for_each(|v| rekey(v, from, to))?,
+        _ => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1032,5 +1247,102 @@ mod tests {
     #[test]
     fn uri_checksum_matches_sdk_vector() {
         assert_eq!(B64.encode(Sha256::digest(b"https://test.com")), "OWk2vQvwYD1nhLZdA+ltrpBWbDa2JmHyjUEWxRZSS8w=");
+    }
+
+    fn org_sync(user_key: &SymmetricKey, org_key: &SymmetricKey) -> Value {
+        use rsa::pkcs8::EncodePrivateKey;
+        let private_key = rsa::PrivateKey::new(&mut rand::rng(), 1024).unwrap();
+        let der = private_key.to_pkcs8_der().unwrap();
+        let wrapped = private_key
+            .to_public_key()
+            .oaep_encrypt_with_rng::<sha1::Sha1, _>(&mut rand::rng(), &org_key.to_bytes())
+            .unwrap();
+        let mut sync = sync_fixture(user_key);
+        sync["profile"]["privateKey"] = json!(user_key.encrypt_bytes(der.as_bytes()).unwrap());
+        sync["profile"]["organizations"] = json!([{
+            "id": "o1", "name": "Team", "key": format!("4.{}", B64.encode(wrapped)), "type": 2, "status": 2,
+            "usePolicies": true, "permissions": { "accessImportExport": true }
+        }]);
+        sync["collections"] = json!([
+            { "id": "col1", "organizationId": "o1", "name": org_key.encrypt_str("Shared").unwrap(), "readOnly": false },
+            { "id": "col2", "organizationId": "o1", "name": org_key.encrypt_str("Look only").unwrap(), "readOnly": true }
+        ]);
+        sync["policies"] = json!([{ "organizationId": "o1", "type": 5, "enabled": true, "data": null }]);
+        sync
+    }
+
+    #[test]
+    fn reads_membership_collections_and_policies() {
+        let (user_key, org_key) = (SymmetricKey::generate(), SymmetricKey::generate());
+        let vault = Vault::from_sync(user_key.clone(), &org_sync(&user_key, &org_key)).unwrap();
+        let org = vault.organization("o1").unwrap();
+        assert_eq!((org.role, org.can_export, org.is_admin()), (OrgRole::User, true, false));
+        let writable: Vec<_> = vault.writable_collections("o1").iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(writable, ["Shared"]);
+        assert_eq!(vault.item_owners().len(), 1);
+        assert!(vault.policies.personal_ownership);
+        let cached = Vault::from_sync(user_key, &vault.to_cache()).unwrap();
+        assert!(cached.policies.personal_ownership);
+    }
+
+    #[test]
+    fn new_org_item_is_wrapped_with_the_org_key() {
+        let (user_key, org_key) = (SymmetricKey::generate(), SymmetricKey::generate());
+        let vault = Vault::from_sync(user_key.clone(), &org_sync(&user_key, &org_key)).unwrap();
+        let mut draft = ItemDraft::new(ItemKind::SecureNote);
+        draft.name = "Team wifi".into();
+        draft.org_id = Some("o1".into());
+        let body = vault.build_cipher_request(&draft).unwrap();
+        assert_eq!(body["organizationId"], "o1");
+        assert!(user_key.decrypt_key(body["key"].as_str().unwrap()).is_err());
+        let item_key = org_key.decrypt_key(body["key"].as_str().unwrap()).unwrap();
+        assert_eq!(item_key.decrypt_str(body["name"].as_str().unwrap()).unwrap(), "Team wifi");
+    }
+
+    #[test]
+    fn moving_an_item_without_its_own_key_rekeys_everything() {
+        let (user_key, org_key) = (SymmetricKey::generate(), SymmetricKey::generate());
+        let mut sync = org_sync(&user_key, &org_key);
+        let file_key = SymmetricKey::generate();
+        let e = |s: &str| user_key.encrypt_str(s).unwrap();
+        sync["ciphers"][0]["passwordHistory"] =
+            json!([{ "password": e("older"), "lastUsedDate": "2025-01-01T00:00:00Z" }]);
+        sync["ciphers"][0]["attachments"] = json!([{
+            "id": "a1", "fileName": e("codes.txt"), "key": user_key.encrypt_bytes(&file_key.to_bytes()).unwrap(), "size": 5
+        }]);
+        let vault = Vault::from_sync(user_key.clone(), &sync).unwrap();
+
+        let body = vault.build_share_request("c1", "o1").unwrap();
+        let item_key = org_key.decrypt_key(body["key"].as_str().unwrap()).unwrap();
+        let d = |v: &Value| item_key.decrypt_str(v.as_str().unwrap()).unwrap();
+        assert_eq!(d(&body["name"]), "GitHub");
+        assert_eq!(d(&body["login"]["password"]), "old-pass");
+        assert_eq!(d(&body["login"]["uris"][0]["uri"]), "https://github.com");
+        assert_eq!(d(&body["fields"][0]["value"]), "1234");
+        assert_eq!(d(&body["passwordHistory"][0]["password"]), "older");
+        assert_eq!(body["passwordHistory"][0]["lastUsedDate"], "2025-01-01T00:00:00Z");
+        assert_eq!(d(&body["attachments2"]["a1"]["fileName"]), "codes.txt");
+        let moved_file_key = item_key.decrypt_key(body["attachments2"]["a1"]["key"].as_str().unwrap()).unwrap();
+        assert_eq!(moved_file_key.to_bytes(), file_key.to_bytes());
+        assert_eq!((body["organizationId"].as_str(), body["folderId"].as_str()), (Some("o1"), Some("f1")));
+        assert_eq!(body["encryptedFor"], "u1");
+    }
+
+    #[test]
+    fn moving_an_item_with_its_own_key_only_rewraps_it() {
+        let (user_key, org_key) = (SymmetricKey::generate(), SymmetricKey::generate());
+        let mut sync = org_sync(&user_key, &org_key);
+        let item_key = SymmetricKey::generate();
+        sync["ciphers"][1]["key"] = json!(user_key.encrypt_bytes(&item_key.to_bytes()).unwrap());
+        sync["ciphers"][1]["name"] = json!(item_key.encrypt_str("Visa").unwrap());
+        sync["ciphers"][1]["card"] = json!({ "number": item_key.encrypt_str("4111").unwrap() });
+        let vault = Vault::from_sync(user_key.clone(), &sync).unwrap();
+
+        let body = vault.build_share_request("c2", "o1").unwrap();
+        assert_eq!(body["name"], sync["ciphers"][1]["name"]);
+        assert_eq!(body["card"], sync["ciphers"][1]["card"]);
+        let rewrapped = org_key.decrypt_key(body["key"].as_str().unwrap()).unwrap();
+        assert_eq!(rewrapped.to_bytes(), item_key.to_bytes());
+        assert!(vault.build_share_request("c2", "nope").is_err());
     }
 }

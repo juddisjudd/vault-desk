@@ -182,7 +182,7 @@ impl AppView {
     }
 
     fn check_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let minutes = state::settings(cx).auto_lock_minutes;
+        let minutes = state::policies(cx).lock_minutes(state::settings(cx).auto_lock_minutes);
         if minutes > 0
             && matches!(self.screen, Screen::Vault(_))
             && self.last_activity.elapsed() >= Duration::from_secs(minutes as u64 * 60)
@@ -229,6 +229,7 @@ impl AppView {
             log::error!("logout cleanup failed: {e}");
         }
         crate::quick_unlock::forget(cx);
+        state::set_policies(cx, Default::default());
         self.show_login(None, window, cx);
     }
 
