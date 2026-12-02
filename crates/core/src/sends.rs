@@ -67,6 +67,9 @@ impl std::fmt::Debug for SendItem {
 impl Drop for SendItem {
     fn drop(&mut self) {
         self.seed.zeroize();
+        self.name.zeroize();
+        self.notes.zeroize();
+        self.text.zeroize();
     }
 }
 

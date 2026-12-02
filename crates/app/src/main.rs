@@ -56,6 +56,10 @@ fn main() {
         return;
     }
 
+    if let Err(e) = platform::protect_process() {
+        log::warn!("protecting the process memory failed: {e}");
+    }
+
     #[cfg(debug_assertions)]
     let profile = std::env::var("VAULTDESK_PROFILE").ok();
     #[cfg(not(debug_assertions))]

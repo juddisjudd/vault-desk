@@ -22,6 +22,7 @@ use vault_desk_core::store::Store;
 use vault_desk_core::totp;
 use vault_desk_core::transfer::{self, ExportFormat, ExportSet, ImportBundle, Parsed};
 use vault_desk_core::vault::{AttachmentUpload, CustomFieldKind, ItemDraft, ItemKind, VaultItem};
+use zeroize::Zeroizing;
 
 use crate::accounts;
 use crate::app::{AppView, CopyPassword, CopyTotp, CopyUsername, FocusSearch, NewItem, OpenGenerator, SyncNow};
@@ -1319,7 +1320,7 @@ impl VaultView {
     fn enable_pin(
         &mut self,
         page: Entity<SettingsPage>,
-        pin: String,
+        pin: Zeroizing<String>,
         ask_on_start: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1410,8 +1411,8 @@ impl VaultView {
         page: Entity<SettingsPage>,
         source: Option<String>,
         format: ExportFormat,
-        file_password: Option<String>,
-        master_password: String,
+        file_password: Option<Zeroizing<String>>,
+        master_password: Zeroizing<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1528,11 +1529,11 @@ impl VaultView {
         &mut self,
         page: Entity<SettingsPage>,
         content: Vec<u8>,
-        password: Option<String>,
+        password: Option<Zeroizing<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ui = match transfer::parse(&content, password.as_deref(), &self.session.vault) {
+        let ui = match transfer::parse(&content, password.as_deref().map(String::as_str), &self.session.vault) {
             Ok(Parsed::NeedsPassword) => {
                 self.pending_import = Some(PendingImport { content, bundle: None });
                 ImportUi::NeedsPassword(None)

@@ -17,6 +17,7 @@ use crate::platform;
 use crate::ui::{Ico, btn, count, dialog_title, error_text, field, field_icon, icon, time_ago, vaultwarden_mark};
 use crate::updater::{self, UpdateStatus, Updater};
 use crate::{quick_unlock, state, theme};
+use zeroize::Zeroizing;
 
 mod account;
 mod autotype;
@@ -47,15 +48,27 @@ pub enum SettingsEvent {
     Logout,
     SyncNow,
     SaveConnection(Vec<Header>),
-    Export { source: Option<String>, format: ExportFormat, file_password: Option<String>, master_password: String },
+    Export {
+        source: Option<String>,
+        format: ExportFormat,
+        file_password: Option<Zeroizing<String>>,
+        master_password: Zeroizing<String>,
+    },
     ImportPick,
-    ImportPassword(String),
+    ImportPassword(Zeroizing<String>),
     ImportConfirm,
-    EnablePin { pin: String, ask_on_start: bool },
+    EnablePin {
+        pin: Zeroizing<String>,
+        ask_on_start: bool,
+    },
     DisablePin,
     EnableHello,
     DisableHello,
-    ChangePassword { current: String, new: String, hint: String },
+    ChangePassword {
+        current: Zeroizing<String>,
+        new: Zeroizing<String>,
+        hint: String,
+    },
     LoadDevices,
 }
 
@@ -220,7 +233,7 @@ impl SettingsPage {
         let save = {
             let (input, ask_on_start, error) = (input.clone(), ask_on_start.clone(), error.clone());
             Rc::new(move |window: &mut Window, cx: &mut App| -> bool {
-                let pin = input.read(cx).value().to_string();
+                let pin = Zeroizing::new(input.read(cx).value().to_string());
                 if pin.chars().count() < MIN_PIN_LENGTH {
                     *error.borrow_mut() = Some(format!("Use at least {MIN_PIN_LENGTH} characters.").into());
                     window.refresh();
@@ -349,16 +362,16 @@ impl SettingsPage {
     }
 
     fn start_export(&mut self, cx: &mut Context<Self>) {
-        let master = self.master_password.read(cx).value().to_string();
+        let master = Zeroizing::new(self.master_password.read(cx).value().to_string());
         let file_password = match self.export_format {
             ExportFormat::EncryptedJson => {
-                let pw = self.export_password.read(cx).value().to_string();
+                let pw = Zeroizing::new(self.export_password.read(cx).value().to_string());
                 if pw.is_empty() {
                     self.export_ui = ExportUi::Error("Choose a password for the file.".into());
                     cx.notify();
                     return;
                 }
-                if pw != *self.export_confirm.read(cx).value() {
+                if *pw != *self.export_confirm.read(cx).value() {
                     self.export_ui = ExportUi::Error("The file passwords don't match.".into());
                     cx.notify();
                     return;
@@ -541,7 +554,7 @@ impl SettingsPage {
                     .child(h_flex().justify_end().child(
                         btn("import-unlock").primary().small().label("Continue").on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
-                                let pw = this.import_password.read(cx).value().to_string();
+                                let pw = Zeroizing::new(this.import_password.read(cx).value().to_string());
                                 cx.emit(SettingsEvent::ImportPassword(pw));
                             },
                         )),

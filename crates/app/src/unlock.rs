@@ -7,6 +7,7 @@ use vault_desk_core::Error;
 use vault_desk_core::quick_unlock::{self, HelloUnlock};
 use vault_desk_core::session::{self, Session};
 use vault_desk_core::store::AccountState;
+use zeroize::Zeroizing;
 
 use crate::accounts;
 use crate::app::AppView;
@@ -100,7 +101,7 @@ impl UnlockView {
         if self.busy || self.hello_busy {
             return;
         }
-        let secret = if self.use_pin { &self.pin } else { &self.password }.read(cx).value().to_string();
+        let secret = Zeroizing::new(if self.use_pin { &self.pin } else { &self.password }.read(cx).value().to_string());
         if secret.is_empty() {
             return;
         }

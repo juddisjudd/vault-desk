@@ -9,13 +9,14 @@ use vault_desk_core::session::{self, LoginStep};
 use super::VaultView;
 use crate::settings::{DevicesUi, PasswordUi, SettingsPage};
 use crate::state;
+use zeroize::Zeroizing;
 
 impl VaultView {
     pub(super) fn change_master_password(
         &mut self,
         page: Entity<SettingsPage>,
-        current: String,
-        new: String,
+        current: Zeroizing<String>,
+        new: Zeroizing<String>,
         hint: String,
         window: &mut Window,
         cx: &mut Context<Self>,

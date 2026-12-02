@@ -71,6 +71,8 @@ Security defaults:
 - The vault locks after 15 minutes without use, and when Windows locks or goes to sleep. Ctrl+L locks it right away.
 - Copied passwords are kept out of Windows clipboard history and cloud clipboard, and are cleared after 30 seconds.
 - VaultDesk is left out of screenshots, screen recordings and shared screens. Turn on **Allow screenshots and screen sharing** in Settings to change this.
+- Windows denies other programs running as you the right to read or change VaultDesk's memory, and the right to remove this protection. They can still see that VaultDesk runs and close it. This stops simple memory-reading tools. It does not stop programs running as administrator, or malware that uses other tricks.
+- When the vault locks, VaultDesk overwrites its keys and the decrypted items and Sends before it frees them. It does the same with your master password, PIN and file passwords once it has used them. Copies of text that was shown on screen can stay in freed memory until it is reused.
 
 Shortcuts:
 
@@ -203,7 +205,7 @@ As in Bitwarden, owners and admins are exempt from some policies. Vaultwarden do
 | Website icons | `%APPDATA%\VaultDesk\icons` | Not encrypted. Deleted when you log out |
 | Accounts you add after the first | `%APPDATA%\VaultDesk\accounts\<id>`, and `VaultDesk.<id>` in Windows Credential Manager | The same protection as the first account. Deleted when you log out of that account |
 | `bitwarden://` link handler | `HKEY_CURRENT_USER\Software\Classes\bitwarden` | Added only while VaultDesk waits for Duo, and only when no other app owns the link. Removed after |
-| Decrypted vault | Memory, only while unlocked | Keys are wiped when the vault locks |
+| Decrypted vault | Memory, only while unlocked | Programs not running as administrator cannot read it. Keys and decrypted items are wiped when the vault locks |
 
 The uninstaller asks whether to delete this data. To delete it yourself, run `vault-desk.exe --purge-data`.
 

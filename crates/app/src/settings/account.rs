@@ -9,6 +9,7 @@ use vault_desk_core::health;
 use super::{SettingsEvent, SettingsPage, row};
 use crate::state;
 use crate::ui::{Ico, btn, error_text, field, field_icon, format_date, icon, strength_meter, time_ago};
+use zeroize::Zeroizing;
 
 const MIN_LENGTH: usize = 12;
 
@@ -108,7 +109,7 @@ impl SettingsPage {
         if self.password_ui == PasswordUi::Working {
             return;
         }
-        let read = |input: &Entity<InputState>| input.read(cx).value().to_string();
+        let read = |input: &Entity<InputState>| Zeroizing::new(input.read(cx).value().to_string());
         let current = read(&self.password.current);
         let new = read(&self.password.new);
         let confirm = read(&self.password.confirm);
@@ -125,7 +126,7 @@ impl SettingsPage {
             Some("The new passwords don't match.".to_string())
         } else if new == current {
             Some("The new password is the same as the current one.".to_string())
-        } else if hint == new {
+        } else if hint == *new {
             Some("Your hint can't be your password.".to_string())
         } else {
             None

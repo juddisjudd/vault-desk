@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::json::str_field;
 use crate::policy::Policies;
 use crate::sends::SendItem;
+use zeroize::Zeroize;
 
 const PASSWORD_HISTORY_LIMIT: usize = 5;
 
@@ -386,6 +387,46 @@ pub struct ItemDraft {
     pub password_history: Vec<PasswordHistoryEntry>,
 }
 
+fn wipe_values(values: &mut BTreeMap<String, String>) {
+    values.values_mut().for_each(Zeroize::zeroize);
+}
+
+impl Drop for UriEntry {
+    fn drop(&mut self) {
+        self.uri.zeroize();
+    }
+}
+
+impl Drop for CustomField {
+    fn drop(&mut self) {
+        self.name.zeroize();
+        self.value.zeroize();
+    }
+}
+
+impl Drop for PasswordHistoryEntry {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+impl Drop for VaultItem {
+    fn drop(&mut self) {
+        self.name.zeroize();
+        self.notes.zeroize();
+        self.search_text.zeroize();
+        wipe_values(&mut self.values);
+    }
+}
+
+impl Drop for ItemDraft {
+    fn drop(&mut self) {
+        self.name.zeroize();
+        self.notes.zeroize();
+        wipe_values(&mut self.values);
+    }
+}
+
 impl ItemDraft {
     pub fn new(kind: ItemKind) -> Self {
         Self {
@@ -424,12 +465,11 @@ impl ItemDraft {
     }
 
     pub fn clone_of(item: &VaultItem) -> Self {
-        Self {
-            id: None,
-            name: format!("{} - Clone", item.name),
-            password_history: item.password_history.clone(),
-            ..Self::from_item(item)
-        }
+        let mut draft = Self::from_item(item);
+        draft.id = None;
+        draft.name = format!("{} - Clone", item.name);
+        draft.password_history = item.password_history.clone();
+        draft
     }
 }
 

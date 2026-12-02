@@ -11,6 +11,7 @@ use vault_desk_core::api::{Header, ServerInfo, TwoFactorAnswer, TwoFactorKind};
 use vault_desk_core::session::{self, LoginStep, PendingLogin, SsoUnlock};
 use vault_desk_core::two_factor::{SecurityKeyRequest, duo_auth_url, duo_token};
 use vault_desk_core::{Error, Result};
+use zeroize::Zeroizing;
 
 use crate::accounts;
 use crate::app::AppView;
@@ -304,7 +305,7 @@ impl LoginView {
             return;
         }
         let email = Self::value(&self.email, cx);
-        let password = self.password.read(cx).value().to_string();
+        let password = Zeroizing::new(self.password.read(cx).value().to_string());
         let url = match self.save_connection(cx) {
             Ok(url) => url,
             Err(e) => {
@@ -782,7 +783,7 @@ impl LoginView {
 
     fn submit_sso_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(SsoStage::Unlock { pending, password }) = &self.sso else { return };
-        let secret = password.read(cx).value().to_string();
+        let secret = Zeroizing::new(password.read(cx).value().to_string());
         if secret.is_empty() {
             self.error = Some("Enter your master password.".into());
             cx.notify();
