@@ -8617,7 +8617,7 @@ dependencies = [
 
 [[package]]
 name = "vault-desk"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "async-channel",
  "clipboard-win",
@@ -8640,7 +8640,7 @@ dependencies = [
 
 [[package]]
 name = "vault-desk-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "aes 0.9.4",
  "argon2",
@@ -8681,7 +8681,7 @@ dependencies = [
 
 [[package]]
 name = "vault-desk-passkeys"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "env_logger",
  "log",

@@ -5,7 +5,7 @@
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
   IgnorableNamespaces="uap uap10 rescap com">
-  <Identity Name="VaultDesk.PasskeyProvider" Publisher="CN=VaultDesk" Version="0.8.0.0" ProcessorArchitecture="x64" />
+  <Identity Name="VaultDesk.PasskeyProvider" Publisher="CN=VaultDesk" Version="0.8.1.0" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>VaultDesk</DisplayName>
     <PublisherDisplayName>VaultDesk</PublisherDisplayName>
