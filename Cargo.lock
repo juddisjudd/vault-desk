@@ -1873,6 +1873,7 @@ dependencies = [
  "elliptic-curve",
  "rfc6979",
  "signature",
+ "spki",
  "zeroize",
 ]
 
@@ -1917,6 +1918,8 @@ dependencies = [
  "ff",
  "group",
  "hybrid-array",
+ "pem-rfc7468",
+ "pkcs8",
  "rand_core 0.10.1",
  "sec1",
  "subtle",
@@ -6339,7 +6342,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
 dependencies = [
  "elliptic-curve",
+ "once_cell",
  "primefield",
+ "serdect",
  "wnaf",
 ]
 
@@ -8650,6 +8655,7 @@ dependencies = [
  "jiff",
  "keyring",
  "log",
+ "p256",
  "pbkdf2 0.13.0",
  "rand 0.10.4",
  "rmpv",
@@ -8671,6 +8677,18 @@ dependencies = [
  "zeroize",
  "zip",
  "zxcvbn",
+]
+
+[[package]]
+name = "vault-desk-passkeys"
+version = "0.8.0"
+dependencies = [
+ "env_logger",
+ "log",
+ "vault-desk-core",
+ "win-webauthn",
+ "windows 0.62.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -9158,6 +9176,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bae2f2b2b816647a1cab1acc91f5bd20812d53cb344382635ec2181940c8034f"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "win-webauthn"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "tracing",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

@@ -164,6 +164,12 @@ struct Tokens {
     expires_at: Instant,
 }
 
+const MAX_EXPIRES_IN: u64 = 86_400 * 365;
+
+fn token_expiry(expires_in: u64) -> Instant {
+    Instant::now() + Duration::from_secs(expires_in.min(MAX_EXPIRES_IN).saturating_sub(60))
+}
+
 #[derive(Clone)]
 pub struct ApiClient {
     agent: ureq::Agent,
@@ -172,6 +178,7 @@ pub struct ApiClient {
     headers: Vec<Header>,
     device: DeviceInfo,
     tokens: Arc<Mutex<Option<Tokens>>>,
+    refresh_lock: Arc<Mutex<()>>,
 }
 
 pub fn normalize_server_url(url: &str) -> Result<String> {
@@ -213,6 +220,7 @@ impl ApiClient {
             headers: headers.into_iter().filter(|h| !h.name.trim().is_empty()).collect(),
             device,
             tokens: Arc::new(Mutex::new(None)),
+            refresh_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -374,7 +382,7 @@ impl ApiClient {
             *self.tokens.lock().unwrap() = Some(Tokens {
                 access: login.access_token.clone(),
                 refresh: login.refresh_token.clone(),
-                expires_at: Instant::now() + Duration::from_secs(login.expires_in.saturating_sub(60)),
+                expires_at: token_expiry(login.expires_in),
             });
             return Ok(login);
         }
@@ -452,27 +460,39 @@ impl ApiClient {
         let req = self.decorate(self.agent.post(self.url("/identity/connect/token")));
         let (status, body) = Self::read(req.send_form(form))?;
         if !(200..300).contains(&status) {
-            self.clear_tokens();
-            return Err(match status {
-                400 | 401 => Error::SessionExpired,
-                _ => Self::error_from(status, &body),
-            });
+            if matches!(status, 400 | 401) {
+                let mut guard = self.tokens.lock().unwrap();
+                if guard.as_ref().is_some_and(|t| t.refresh == refresh) {
+                    *guard = None;
+                }
+                return Err(Error::SessionExpired);
+            }
+            return Err(Self::error_from(status, &body));
         }
         let access = str_field(&body, "access_token")
             .ok_or_else(|| Error::Protocol("refresh response had no access token".into()))?;
         let new_refresh = str_field(&body, "refresh_token").unwrap_or_else(|| refresh.to_string());
         let expires_in = body.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
-        *self.tokens.lock().unwrap() = Some(Tokens {
-            access: access.clone(),
-            refresh: new_refresh,
-            expires_at: Instant::now() + Duration::from_secs(expires_in.saturating_sub(60)),
-        });
+        *self.tokens.lock().unwrap() =
+            Some(Tokens { access: access.clone(), refresh: new_refresh, expires_at: token_expiry(expires_in) });
         Ok(access)
     }
 
     pub(crate) fn access_token(&self, force_refresh: bool) -> Result<String> {
+        self.access_token_for(force_refresh, None)
+    }
+
+    fn access_token_for(&self, force_refresh: bool, stale_access: Option<&str>) -> Result<String> {
+        if !force_refresh {
+            let tokens = self.tokens.lock().unwrap().clone().ok_or(Error::SessionExpired)?;
+            if !tokens.access.is_empty() && Instant::now() < tokens.expires_at {
+                return Ok(tokens.access);
+            }
+        }
+        let _refresh_guard = self.refresh_lock.lock().unwrap();
         let tokens = self.tokens.lock().unwrap().clone().ok_or(Error::SessionExpired)?;
-        if !force_refresh && !tokens.access.is_empty() && Instant::now() < tokens.expires_at {
+        let fresh = !tokens.access.is_empty() && Instant::now() < tokens.expires_at;
+        if fresh && (!force_refresh || stale_access.is_some_and(|old| old != tokens.access)) {
             return Ok(tokens.access);
         }
         self.refresh(&tokens.refresh)
@@ -483,9 +503,9 @@ impl ApiClient {
     }
 
     fn authed_with(&self, method: &str, path: &str, body: Payload<'_>) -> Result<Value> {
-        let mut force = false;
+        let mut stale: Option<String> = None;
         loop {
-            let token = self.access_token(force)?;
+            let token = self.access_token_for(stale.is_some(), stale.as_deref())?;
             let url = self.url(path);
             let auth = format!("Bearer {token}");
             let result = match method {
@@ -508,8 +528,8 @@ impl ApiClient {
                 _ => unreachable!("unsupported method {method}"),
             };
             let (status, value) = result?;
-            if status == 401 && !force {
-                force = true;
+            if status == 401 && stale.is_none() {
+                stale = Some(token);
                 continue;
             }
             if (200..300).contains(&status) {
@@ -849,11 +869,19 @@ fn parse_server_info(body: &Value) -> ServerInfo {
 }
 
 pub fn parse_kdf(body: &Value) -> Option<KdfParams> {
-    let kdf = body.get("kdf")?.as_u64()? as u8;
-    let iterations = body.get("kdfIterations")?.as_u64()? as u32;
-    let memory = body.get("kdfMemory").and_then(Value::as_u64).map(|v| v as u32);
-    let parallelism = body.get("kdfParallelism").and_then(Value::as_u64).map(|v| v as u32);
-    Some(KdfParams { kdf, iterations, memory, parallelism })
+    let kdf = u8::try_from(body.get("kdf")?.as_u64()?).ok()?;
+    let iterations = u32::try_from(body.get("kdfIterations")?.as_u64()?).ok()?;
+    let memory = match body.get("kdfMemory").and_then(Value::as_u64) {
+        Some(v) => Some(u32::try_from(v).ok()?),
+        None => None,
+    };
+    let parallelism = match body.get("kdfParallelism").and_then(Value::as_u64) {
+        Some(v) => Some(u32::try_from(v).ok()?),
+        None => None,
+    };
+    let params = KdfParams { kdf, iterations, memory, parallelism };
+    params.validate().ok()?;
+    Some(params)
 }
 
 fn parse_login(body: &Value) -> Result<LoginResponse> {

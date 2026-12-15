@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  IgnorableNamespaces="uap uap10 rescap com">
+  <Identity Name="VaultDesk.PasskeyProvider" Publisher="CN=VaultDesk" Version="0.8.0.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>VaultDesk</DisplayName>
+    <PublisherDisplayName>VaultDesk</PublisherDisplayName>
+    <Logo>vault-desk.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26200.0" />
+  </Dependencies>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="unvirtualizedResources" />
+  </Capabilities>
+  <Applications>
+    <Application Id="Passkeys" Executable="vault-desk-passkeys.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements DisplayName="VaultDesk passkeys" Description="Lets Windows use the passkeys saved in VaultDesk." BackgroundColor="transparent" Square150x150Logo="vault-desk.png" Square44x44Logo="vault-desk.png" AppListEntry="none" />
+      <Extensions>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:ExeServer Executable="vault-desk-passkeys.exe" Arguments="serve" DisplayName="VaultDesk">
+              <com:Class Id="f1099cf4-781b-4fe0-a215-461cbb079910" DisplayName="VaultDesk" />
+            </com:ExeServer>
+          </com:ComServer>
+        </com:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+</Package>

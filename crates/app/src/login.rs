@@ -56,6 +56,8 @@ pub struct LoginView {
     cf_rejected: bool,
     busy: bool,
     checking: bool,
+    check_gen: u64,
+    attempt: u64,
     server_ok: Option<bool>,
     server_message: Option<SharedString>,
     server_info: Option<ServerInfo>,
@@ -97,12 +99,11 @@ impl LoginView {
         };
         let (cf_id_value, cf_secret_value) = (header_value(CF_ID), header_value(CF_SECRET));
 
+        let server_value = saved.as_ref().map_or(settings.server_url.clone(), |a| a.server_url.clone());
         let server = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("https://vault.example.com")
-                .default_value(saved.as_ref().map_or(settings.server_url.clone(), |a| a.server_url.clone()))
+            InputState::new(window, cx).placeholder("https://vault.example.com").default_value(server_value.clone())
         });
-        let email = cx.new(|cx| InputState::new(window, cx).placeholder("Email").default_value(email_value));
+        let email = cx.new(|cx| InputState::new(window, cx).placeholder("Email").default_value(email_value.clone()));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Master password"));
         let cf_id =
             cx.new(|cx| InputState::new(window, cx).placeholder("Client ID").default_value(cf_id_value.clone()));
@@ -122,6 +123,9 @@ impl LoginView {
         }
         subs.push(cx.subscribe_in(&server, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Change => {
+                this.check_gen += 1;
+                this.checking = false;
+                this.checked_url = None;
                 this.server_ok = None;
                 this.server_message = None;
                 this.server_info = None;
@@ -133,9 +137,9 @@ impl LoginView {
             _ => {}
         }));
 
-        let focus_target = if settings.server_url.is_empty() {
+        let focus_target = if server_value.is_empty() {
             &server
-        } else if settings.email.is_empty() {
+        } else if email_value.is_empty() {
             &email
         } else {
             &password
@@ -166,6 +170,8 @@ impl LoginView {
             cf_rejected: demo_state == "rejected",
             busy: false,
             checking: false,
+            check_gen: 0,
+            attempt: 0,
             server_ok: demo_error.as_ref().map(|_| false),
             server_message: demo_error,
             server_info: (demo_state == "vaultwarden")
@@ -228,7 +234,7 @@ impl LoginView {
     // Explicit checks report every result; automatic ones (open, leaving the field) stay quiet unless they find Cloudflare Access.
     fn run_check(&mut self, explicit: bool, window: &mut Window, cx: &mut Context<Self>) {
         let raw = Self::value(&self.server, cx);
-        if !explicit && (raw.is_empty() || self.checked_url.as_deref() == Some(raw.as_str()) || self.checking) {
+        if !explicit && (raw.is_empty() || self.checked_url.as_deref() == Some(raw.as_str())) {
             return;
         }
         let url = match self.save_connection(cx) {
@@ -242,6 +248,8 @@ impl LoginView {
                 return;
             }
         };
+        self.check_gen += 1;
+        let check_gen = self.check_gen;
         self.checked_url = Some(raw);
         self.checking = true;
         if explicit {
@@ -254,6 +262,9 @@ impl LoginView {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.check_gen != check_gen {
+                    return;
+                }
                 this.checking = false;
                 match result {
                     Ok(info) => {
@@ -327,6 +338,8 @@ impl LoginView {
             return;
         }
 
+        self.attempt += 1;
+        let attempt = self.attempt;
         self.busy = true;
         self.error = None;
         cx.notify();
@@ -336,6 +349,9 @@ impl LoginView {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.attempt != attempt {
+                    return;
+                }
                 this.handle_step(result, window, cx);
             });
         })
@@ -364,8 +380,10 @@ impl LoginView {
                 };
                 self.error = Some(match self.two_factor.as_ref().map(|s| s.kind) {
                     Some(TwoFactorKind::Duo | TwoFactorKind::OrganizationDuo) => {
-                        if let Some(step) = self.two_factor.as_mut() {
-                            step.duo_opened = None;
+                        if let Some(step) = self.two_factor.as_mut()
+                            && step.duo_opened.take().is_some()
+                        {
+                            platform::release_link_scheme();
                         }
                         format!("Duo did not confirm the login{reason}. Open Duo and try again.").into()
                     }
@@ -376,7 +394,14 @@ impl LoginView {
                     _ => friendly(&e),
                 })
             }
-            Err(Error::CloudflareAccess) => self.cloudflare_detected(true, window, cx),
+            Err(Error::CloudflareAccess) => {
+                self.leave_two_factor();
+                self.cancel_device_login();
+                if let Some(SsoStage::Waiting { cancel, .. }) = self.sso.take() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                self.cloudflare_detected(true, window, cx);
+            }
             Err(e) => self.error = Some(friendly(&e)),
         }
         cx.notify();
@@ -470,9 +495,15 @@ impl LoginView {
                 return;
             }
         };
-        let Some(parent) = platform::window_handle(window) else { return };
+        let Some(parent) = platform::window_handle(window) else {
+            self.error = Some("Security keys are not supported on this platform.".into());
+            cx.notify();
+            return;
+        };
         let (pending, remember) = (step.pending.clone(), step.remember);
         let store = state::store(cx);
+        self.attempt += 1;
+        let attempt = self.attempt;
         self.busy = true;
         self.error = None;
         cx.notify();
@@ -483,7 +514,12 @@ impl LoginView {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |this, window, cx| this.handle_step(result, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.attempt != attempt {
+                    return;
+                }
+                this.handle_step(result, window, cx);
+            });
         })
         .detach();
     }
@@ -576,18 +612,26 @@ impl LoginView {
         let answer = TwoFactorAnswer { kind: step.kind, token, remember: step.remember };
         let pending = step.pending.clone();
         let store = state::store(cx);
+        self.attempt += 1;
+        let attempt = self.attempt;
         self.busy = true;
         self.error = None;
         cx.notify();
         let task = cx.background_spawn(async move { pending.submit(&store, &answer) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |this, window, cx| this.handle_step(result, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.attempt != attempt {
+                    return;
+                }
+                this.handle_step(result, window, cx);
+            });
         })
         .detach();
     }
 
     fn back(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.attempt += 1;
         self.leave_two_factor();
         self.cancel_device_login();
         if let Some(SsoStage::Waiting { cancel, .. }) = self.sso.take() {
@@ -713,6 +757,8 @@ impl LoginView {
         let email = Self::value(&self.email, cx);
         let store = state::store(cx);
         let device_id = state::settings(cx).device_id.clone();
+        self.attempt += 1;
+        let attempt = self.attempt;
         self.busy = true;
         self.error = None;
         cx.notify();
@@ -722,6 +768,9 @@ impl LoginView {
         cx.spawn_in(window, async move |this, cx| {
             let started = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.attempt != attempt {
+                    return;
+                }
                 this.busy = false;
                 match started {
                     Ok((login, store)) => this.wait_for_sso(login, store, window, cx),
@@ -791,6 +840,8 @@ impl LoginView {
         }
         let pending = pending.clone();
         let store = state::store(cx);
+        self.attempt += 1;
+        let attempt = self.attempt;
         self.busy = true;
         self.error = None;
         cx.notify();
@@ -798,6 +849,9 @@ impl LoginView {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.attempt != attempt {
+                    return;
+                }
                 this.busy = false;
                 match result {
                     Ok(session) => {
@@ -1185,5 +1239,15 @@ impl Render for LoginView {
             ),
             cx,
         )
+    }
+}
+
+impl Drop for LoginView {
+    fn drop(&mut self) {
+        self.leave_two_factor();
+        self.cancel_device_login();
+        if let Some(SsoStage::Waiting { cancel, .. }) = self.sso.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 }

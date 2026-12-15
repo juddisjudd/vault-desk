@@ -77,6 +77,7 @@ pub struct Settings {
     pub check_for_updates: bool,
     pub ssh_agent: bool,
     pub ssh_prompt: SshPrompt,
+    pub passkeys: bool,
     pub autotype: bool,
     pub autotype_shortcut: AutotypeShortcut,
     pub autotype_enter: bool,
@@ -109,12 +110,17 @@ impl Default for Settings {
             check_for_updates: true,
             ssh_agent: false,
             ssh_prompt: SshPrompt::default(),
+            passkeys: false,
             autotype: false,
             autotype_shortcut: AutotypeShortcut::default(),
             autotype_enter: false,
             active_account: String::new(),
         }
     }
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +133,8 @@ pub struct AccountState {
     pub last_sync: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<PinSetup>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pin_failures: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +154,30 @@ pub struct Store {
     service: String,
 }
 
+fn ensure_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+        file.write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
+}
+
 impl Store {
     pub fn open_default() -> Result<Self> {
         Self::open_profile(None)
@@ -163,7 +195,7 @@ impl Store {
     }
 
     pub fn open(dir: PathBuf) -> Result<Self> {
-        std::fs::create_dir_all(&dir)?;
+        ensure_dir(&dir)?;
         Ok(Self { dir, service: KEYRING_SERVICE.to_string() })
     }
 
@@ -175,7 +207,7 @@ impl Store {
             return Err(Error::Storage(format!("invalid account id {id:?}")));
         }
         let dir = self.dir.join(ACCOUNTS_DIR).join(id);
-        std::fs::create_dir_all(&dir)?;
+        ensure_dir(&dir)?;
         Ok(Store { dir, service: format!("{}.{id}", self.service) })
     }
 
@@ -251,9 +283,12 @@ impl Store {
 
     fn write_json<T: Serialize>(&self, file: &str, value: &T) -> Result<()> {
         let path = self.dir.join(file);
-        let tmp = self.dir.join(format!("{file}.tmp"));
-        std::fs::write(&tmp, serde_json::to_vec(value)?)?;
-        std::fs::rename(&tmp, &path)?;
+        let tmp = self.dir.join(format!("{file}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let bytes = serde_json::to_vec(value)?;
+        if let Err(e) = write_private(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -265,13 +300,18 @@ impl Store {
     }
 
     pub fn load_settings(&self) -> Settings {
-        let settings = self.read_json::<Settings>(SETTINGS_FILE).ok().flatten();
-        let fresh = settings.is_none();
-        let settings = settings.unwrap_or_default();
-        if fresh {
-            let _ = self.save_settings(&settings);
+        match self.read_json::<Settings>(SETTINGS_FILE) {
+            Ok(Some(settings)) => settings,
+            Ok(None) => {
+                let settings = Settings::default();
+                let _ = self.save_settings(&settings);
+                settings
+            }
+            Err(e) => {
+                log::error!("loading {SETTINGS_FILE}: {e}");
+                Settings::default()
+            }
         }
-        settings
     }
 
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
@@ -299,12 +339,24 @@ impl Store {
     }
 
     pub fn clear_account(&self) -> Result<()> {
-        self.remove(ACCOUNT_FILE)?;
-        self.remove(CACHE_FILE)?;
-        self.icon_cache().clear()?;
-        self.delete_secret(PIN_SECRET)?;
-        self.delete_secret(HELLO_SECRET)?;
-        self.delete_secret("refresh-token")
+        let mut first_err = None;
+        let mut record = |res: Result<()>| {
+            if let Err(e) = res
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        };
+        record(self.delete_secret(PIN_SECRET));
+        record(self.delete_secret(HELLO_SECRET));
+        record(self.delete_secret("refresh-token"));
+        record(self.remove(ACCOUNT_FILE));
+        record(self.remove(CACHE_FILE));
+        record(self.icon_cache().clear().map_err(Error::from));
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub fn get_secret(&self, name: &str) -> Result<Option<String>> {
@@ -372,6 +424,7 @@ mod tests {
             protected_user_key: "2.x".into(),
             last_sync: None,
             pin: None,
+            pin_failures: 0,
         };
         assert_eq!(root.free_account_id(), "");
         root.save_account(&account("zoe@example.com")).unwrap();

@@ -11,15 +11,21 @@ use crate::vault::{CustomField, CustomFieldKind, ItemDraft, ItemKind, PasswordHi
 const MAX_HISTORY: usize = 5;
 
 pub(crate) fn parse(data: &Value) -> Result<ImportBundle> {
-    let account = list(data.get("accounts"))
-        .next()
-        .ok_or_else(|| Error::Protocol("This 1Password export has no accounts.".into()))?;
+    let accounts: Vec<&Value> = list(data.get("accounts")).collect();
+    if accounts.is_empty() {
+        return Err(Error::Protocol("This 1Password export has no accounts.".into()));
+    }
     let mut out = Builder::new("1Password");
-    for vault in list(account.get("vaults")) {
-        for raw in list(vault.get("items")) {
-            match draft(raw) {
-                Some((d, folder)) => out.push(d, &folder),
-                None => out.skip(),
+    for account in accounts {
+        for vault in list(account.get("vaults")) {
+            for raw in list(vault.get("items")) {
+                if raw.get("state").and_then(Value::as_str) == Some("trashed") {
+                    continue;
+                }
+                match draft(raw) {
+                    Some((d, folder)) => out.push(d, &folder),
+                    None => out.skip(),
+                }
             }
         }
     }
@@ -167,7 +173,7 @@ fn place(d: &mut ItemDraft, category: &str, f: &Field) -> bool {
             "cvv" => set_if_empty(d, "code", value),
             "cardholder" | "owner" => set_if_empty(d, "cardholderName", value),
             "type" => true,
-            "expiry" if value.len() == 6 => {
+            "expiry" if value.len() == 6 && value.bytes().all(|b| b.is_ascii_digit()) => {
                 set(d, "expYear", &value[..4]);
                 set(d, "expMonth", value[4..].trim_start_matches('0'));
                 true

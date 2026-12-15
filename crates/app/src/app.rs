@@ -18,6 +18,7 @@ use crate::{state, theme};
 
 mod agent;
 mod autotype;
+mod passkeys;
 
 gpui_kit::actions!(
     vault_desk,
@@ -54,6 +55,7 @@ pub struct AppView {
     window_flags: Option<(bool, bool)>,
     agent: agent::Agent,
     autotype: autotype::Autotype,
+    passkeys: passkeys::Passkeys,
     _ticker: Task<()>,
     _platform_poll: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -93,9 +95,11 @@ impl AppView {
             this.sync_tray(cx);
             this.sync_agent(cx);
             this.sync_autotype(cx);
+            this.sync_passkeys(cx);
         });
         let agent = agent::Agent::new(window, cx);
         let autotype = autotype::Autotype::new(window, cx);
+        let passkeys = passkeys::Passkeys::new(window, cx);
 
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -119,6 +123,7 @@ impl AppView {
             window_flags: None,
             agent,
             autotype,
+            passkeys,
             _ticker: ticker,
             _platform_poll: platform_poll,
             _subscriptions: vec![keystrokes, appearance, settings_changed],
@@ -127,6 +132,7 @@ impl AppView {
         view.sync_tray(cx);
         view.sync_agent(cx);
         view.sync_autotype(cx);
+        view.sync_passkeys(cx);
         if view.tray.is_none() {
             platform::show_window(window);
         }
@@ -228,6 +234,7 @@ impl AppView {
     }
 
     fn leave_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_passkey_prompt(window, cx);
         window.close_all_dialogs(cx);
         window.clear_notifications(cx);
         self.agent.forget_approvals();
@@ -250,7 +257,7 @@ impl AppView {
             }
             None => Self::first_screen(cx.entity().downgrade(), window, cx),
         };
-        self.serve_waiting_agent_requests(window, cx);
+        self.serve_waiting_requests(window, cx);
         cx.notify();
     }
 
@@ -296,7 +303,7 @@ impl AppView {
         let app = cx.entity().downgrade();
         self.last_activity = Instant::now();
         self.screen = Screen::Vault(cx.new(|cx| VaultView::new(app, session, window, cx)));
-        self.serve_waiting_agent_requests(window, cx);
+        self.serve_waiting_requests(window, cx);
         cx.notify();
     }
 
@@ -307,10 +314,22 @@ impl AppView {
         }
     }
 
+    fn cancel_passkey_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Screen::Vault(view) = &self.screen {
+            view.update(cx, |view, cx| view.cancel_passkey(window, cx));
+        }
+    }
+
+    fn serve_waiting_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.serve_waiting_agent_requests(window, cx);
+        self.serve_waiting_passkey_request(window, cx);
+    }
+
     pub fn lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.screen, Screen::Vault(_)) {
             return;
         }
+        self.cancel_passkey_prompt(window, cx);
         window.close_all_dialogs(cx);
         window.clear_notifications(cx);
         self.agent.forget_approvals();
@@ -352,7 +371,7 @@ impl AppView {
         let app = cx.entity().downgrade();
         self.screen = Screen::Login(cx.new(|cx| LoginView::new(app, message, window, cx)));
         self.agent.forget_approvals();
-        self.serve_waiting_agent_requests(window, cx);
+        self.serve_waiting_requests(window, cx);
         cx.notify();
     }
 

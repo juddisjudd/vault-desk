@@ -10,6 +10,8 @@ pub mod icons;
 mod importers;
 mod json;
 pub mod notifications;
+pub mod passkey;
+pub mod passkey_ipc;
 pub mod policy;
 pub mod quick_unlock;
 pub mod sends;

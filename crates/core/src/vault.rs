@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::crypto::{EncString, SymmetricKey, decrypt_org_key, decrypt_private_key};
 use crate::error::{Error, Result};
 use crate::json::str_field;
+use crate::passkey::{Passkey, credential_id_bytes};
 use crate::policy::Policies;
 use crate::sends::SendItem;
 use zeroize::Zeroize;
@@ -385,6 +386,7 @@ pub struct ItemDraft {
     pub uris: Vec<UriEntry>,
     pub fields: Vec<CustomField>,
     pub password_history: Vec<PasswordHistoryEntry>,
+    pub passkeys: Vec<Passkey>,
 }
 
 fn wipe_values(values: &mut BTreeMap<String, String>) {
@@ -443,6 +445,7 @@ impl ItemDraft {
             uris: Vec::new(),
             fields: Vec::new(),
             password_history: Vec::new(),
+            passkeys: Vec::new(),
         }
     }
 
@@ -461,6 +464,7 @@ impl ItemDraft {
             uris: item.uris.clone(),
             fields: item.fields.clone(),
             password_history: Vec::new(),
+            passkeys: Vec::new(),
         }
     }
 
@@ -500,8 +504,26 @@ impl std::fmt::Debug for Vault {
     }
 }
 
+// A login holds one passkey, as in Bitwarden: a new one replaces it, a known one is updated in place.
+fn with_passkey(stored: Option<&Value>, key: &SymmetricKey, passkey: &Passkey) -> Result<Value> {
+    let entry = passkey.to_stored(|s| key.encrypt_str(s))?;
+    let mut list = stored.and_then(Value::as_array).cloned().unwrap_or_default();
+    let same = |raw: &Value| {
+        str_field(raw, "credentialId")
+            .and_then(|enc| key.decrypt_str(&enc).ok())
+            .and_then(|id| credential_id_bytes(&id).ok())
+            .is_some_and(|id| id == passkey.credential_id)
+    };
+    match list.iter().position(same) {
+        Some(i) => list[i] = entry,
+        None => list = vec![entry],
+    }
+    Ok(Value::Array(list))
+}
+
 fn now_iso() -> String {
-    jiff::Timestamp::now().to_string()
+    let now = jiff::Timestamp::now();
+    now.round(jiff::Unit::Millisecond).unwrap_or(now).to_string()
 }
 
 fn sort_by_name<T>(items: &mut [T], name: impl Fn(&T) -> &str) {
@@ -558,8 +580,9 @@ impl Vault {
         };
 
         for folder in sync.get("folders").and_then(Value::as_array).into_iter().flatten() {
-            vault.upsert_raw_folder(folder);
+            vault.insert_raw_folder(folder);
         }
+        sort_by_name(&mut vault.folders, |f| &f.name);
         for col in sync.get("collections").and_then(Value::as_array).into_iter().flatten() {
             let (Some(id), Some(org_id)) = (str_field(col, "id"), str_field(col, "organizationId")) else { continue };
             let name = match (vault.org_keys.get(&org_id), str_field(col, "name")) {
@@ -581,10 +604,34 @@ impl Vault {
             }
         }
         for raw in sync.get("sends").and_then(Value::as_array).into_iter().flatten() {
-            vault.upsert_raw_send(raw.clone());
+            vault.insert_raw_send(raw.clone());
         }
+        sort_by_name(&mut vault.sends, |s| &s.name);
         sort_by_name(&mut vault.items, |i| &i.name);
         Ok(vault)
+    }
+
+    pub fn crypto_clone(&self) -> Self {
+        Self {
+            user_key: self.user_key.clone(),
+            org_keys: self.org_keys.clone(),
+            user_id: self.user_id.clone(),
+            email: self.email.clone(),
+            name: self.name.clone(),
+            folders: self.folders.clone(),
+            organizations: Vec::new(),
+            collections: Vec::new(),
+            items: Vec::new(),
+            sends: Vec::new(),
+            policies: Policies::default(),
+            supports_archive: self.supports_archive,
+            raw_profile: Value::Null,
+            raw_folders: HashMap::new(),
+            raw_collections: Vec::new(),
+            raw_policies: Vec::new(),
+            raw_ciphers: HashMap::new(),
+            raw_sends: HashMap::new(),
+        }
     }
 
     pub fn user_key(&self) -> &SymmetricKey {
@@ -820,17 +867,26 @@ impl Vault {
         let id = str_field(&raw, "id")?;
         let item = self.decrypt_cipher(&raw)?;
         self.supports_archive |= raw.get("archivedDate").is_some();
-        match self.items.iter_mut().find(|i| i.id == id) {
-            Some(existing) => *existing = item,
-            None => self.items.push(item),
+        let needs_sort = match self.items.iter_mut().find(|i| i.id == id) {
+            Some(existing) => {
+                let changed = existing.name != item.name;
+                *existing = item;
+                changed
+            }
+            None => {
+                self.items.push(item);
+                true
+            }
+        };
+        if needs_sort {
+            sort_by_name(&mut self.items, |i| &i.name);
         }
-        sort_by_name(&mut self.items, |i| &i.name);
         self.raw_ciphers.insert(id.clone(), raw);
         Some(id)
     }
 
     pub fn apply_archive(&mut self, id: &str, archived: bool, response: &Value) -> Option<String> {
-        let mut raw = self.raw_ciphers.get(id)?.clone();
+        let raw = self.raw_ciphers.get_mut(id)?;
         // Bitwarden answers with a partial cipher, so merge instead of replacing to keep folder and favorite.
         if let (Some(target), Some(source)) = (raw.as_object_mut(), response.as_object()) {
             target.extend(source.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -840,7 +896,21 @@ impl Vault {
         } else if raw.get("archivedDate").is_none_or(Value::is_null) {
             raw["archivedDate"] = json!(now_iso());
         }
-        self.upsert_raw_cipher(raw)
+        let archived_date = str_field(raw, "archivedDate");
+        let revision_date = str_field(raw, "revisionDate");
+        let has_content = response
+            .as_object()
+            .is_some_and(|m| CONTENT_FIELDS.iter().any(|k| m.contains_key(*k)) || m.contains_key("key"));
+        if !has_content && let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            self.supports_archive = true;
+            item.archived_date = archived_date;
+            if let Some(rev) = revision_date {
+                item.revision_date = rev;
+            }
+            return Some(id.to_string());
+        }
+        let updated = raw.clone();
+        self.upsert_raw_cipher(updated)
     }
 
     pub fn set_deleted(&mut self, id: &str, deleted: bool) {
@@ -866,7 +936,7 @@ impl Vault {
         self.raw_ciphers.remove(id);
     }
 
-    pub fn upsert_raw_folder(&mut self, raw: &Value) {
+    fn insert_raw_folder(&mut self, raw: &Value) {
         let Some(id) = str_field(raw, "id") else { return };
         let name = str_field(raw, "name")
             .map(|enc| self.user_key.decrypt_str(&enc).unwrap_or_else(|_| "[decryption failed]".into()))
@@ -876,6 +946,10 @@ impl Vault {
             Some(f) => f.name = name,
             None => self.folders.push(Folder { id, name }),
         }
+    }
+
+    pub fn upsert_raw_folder(&mut self, raw: &Value) {
+        self.insert_raw_folder(raw);
         sort_by_name(&mut self.folders, |f| &f.name);
     }
 
@@ -894,7 +968,7 @@ impl Vault {
         self.sends.iter().find(|s| s.id == id)
     }
 
-    pub fn upsert_raw_send(&mut self, raw: Value) -> Option<String> {
+    fn insert_raw_send(&mut self, raw: Value) -> Option<String> {
         let send = match SendItem::decrypt(&raw, &self.user_key) {
             Ok(send) => send,
             Err(e) => {
@@ -908,6 +982,11 @@ impl Vault {
             Some(existing) => *existing = send,
             None => self.sends.push(send),
         }
+        Some(id)
+    }
+
+    pub fn upsert_raw_send(&mut self, raw: Value) -> Option<String> {
+        let id = self.insert_raw_send(raw)?;
         sort_by_name(&mut self.sends, |s| &s.name);
         Some(id)
     }
@@ -935,6 +1014,49 @@ impl Vault {
     }
 
     pub fn build_cipher_request(&self, draft: &ItemDraft) -> Result<Value> {
+        self.cipher_request(draft, None)
+    }
+
+    pub fn build_passkey_request(&self, draft: &ItemDraft, passkey: &Passkey) -> Result<Value> {
+        if draft.kind != ItemKind::Login {
+            return Err(Error::Protocol("passkeys can only be saved in a login".into()));
+        }
+        self.cipher_request(draft, Some(passkey))
+    }
+
+    pub fn decrypt_passkeys_from_raw(&self, raw: &Value) -> Vec<Passkey> {
+        let Ok(key) = self.cipher_key(raw) else { return Vec::new() };
+        let stored = raw.get("login").and_then(|l| l.get("fido2Credentials")).and_then(Value::as_array);
+        stored
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| match Passkey::from_stored(entry, |s| key.decrypt_str(s)) {
+                Ok(passkey) => Some(passkey),
+                Err(e) => {
+                    log::warn!("passkey decode failed: {e}");
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub fn item_passkeys(&self, item_id: &str) -> Vec<Passkey> {
+        self.raw_ciphers.get(item_id).map(|raw| self.decrypt_passkeys_from_raw(raw)).unwrap_or_default()
+    }
+
+    pub fn passkeys(&self, rp_id: &str) -> Vec<(String, Passkey)> {
+        let mut found = Vec::new();
+        for item in self.items.iter().filter(|i| i.kind == ItemKind::Login && i.passkey_count > 0 && !i.deleted) {
+            for passkey in self.item_passkeys(&item.id) {
+                if passkey.rp_id.eq_ignore_ascii_case(rp_id) {
+                    found.push((item.id.clone(), passkey));
+                }
+            }
+        }
+        found
+    }
+
+    fn cipher_request(&self, draft: &ItemDraft, passkey: Option<&Passkey>) -> Result<Value> {
         let existing = match &draft.id {
             Some(id) => Some(self.raw_ciphers.get(id).ok_or_else(|| Error::Protocol(format!("unknown item {id}")))?),
             None => None,
@@ -1005,6 +1127,17 @@ impl Vault {
                 let new_password = draft.values.get("password").map(String::as_str).unwrap_or("");
                 if old_item.is_some() && old_password != new_password {
                     section.insert("passwordRevisionDate".into(), json!(now_iso()));
+                }
+                if let Some(passkey) = passkey {
+                    let list = with_passkey(section.get("fido2Credentials"), &key, passkey)?;
+                    section.insert("fido2Credentials".into(), list);
+                } else if !draft.passkeys.is_empty() {
+                    let list = draft
+                        .passkeys
+                        .iter()
+                        .map(|p| p.to_stored(|s| key.encrypt_str(s)))
+                        .collect::<Result<Vec<_>>>()?;
+                    section.insert("fido2Credentials".into(), Value::Array(list));
                 }
             }
             ItemKind::SecureNote => {
@@ -1077,8 +1210,9 @@ impl Vault {
                 }
                 let mut attachments = Map::new();
                 for a in raw.get("attachments").and_then(Value::as_array).into_iter().flatten() {
+                    let non_empty = |k: &str| a.get(k).filter(|v| v.as_str().is_some_and(|s| !s.is_empty())).cloned();
                     let (Some(id), Some(mut key), Some(mut file_name)) =
-                        (str_field(a, "id"), a.get("key").cloned(), a.get("fileName").cloned())
+                        (str_field(a, "id"), non_empty("key"), non_empty("fileName"))
                     else {
                         return Err(Error::Unsupported(
                             "A file on this item uses an old format. Download it, delete it from the item, move the item, then attach the file again."
@@ -1111,7 +1245,9 @@ const CONTENT_FIELDS: [&str; 9] =
 fn rekey(value: &mut Value, from: &SymmetricKey, to: &SymmetricKey) -> Result<()> {
     match value {
         Value::String(s) => {
-            if let Some(enc) = EncString::parse(s).ok().filter(|e| e.kind == 2) {
+            if let Ok(enc) = EncString::parse(s)
+                && matches!(enc.kind, 0 | 2)
+            {
                 *s = to.encrypt_bytes(&zeroize::Zeroizing::new(enc.decrypt_bytes(from)?))?;
             }
         }
@@ -1236,6 +1372,37 @@ mod tests {
         assert!(vault.to_cache()["ciphers"].as_array().unwrap().iter().any(|c| c["archivedDate"].is_null()));
     }
 
+    #[test]
+    fn logins_store_one_passkey_and_update_it_in_place() {
+        let key = SymmetricKey::generate();
+        let mut vault = Vault::from_sync(key.clone(), &sync_fixture(&key)).unwrap();
+        let save = |vault: &mut Vault, passkey: &Passkey| {
+            let draft = ItemDraft::from_item(vault.item("c1").unwrap());
+            let mut body = vault.build_passkey_request(&draft, passkey).unwrap();
+            body["id"] = json!("c1");
+            vault.upsert_raw_cipher(body);
+        };
+        let mut passkey = Passkey::create("github.com", "GitHub", b"user", "octo", "Octo").unwrap();
+        save(&mut vault, &passkey);
+        let found = vault.passkeys("GitHub.com");
+        assert_eq!((found.len(), found[0].0.as_str()), (1, "c1"));
+        assert_eq!(found[0].1.credential_id, passkey.credential_id);
+        assert_eq!(vault.item("c1").unwrap().value("password"), "old-pass");
+        assert!(vault.passkeys("gitlab.com").is_empty());
+
+        passkey.counter = 3;
+        save(&mut vault, &passkey);
+        let found = vault.passkeys("github.com");
+        assert_eq!((found.len(), found[0].1.counter), (1, 3));
+
+        let other = Passkey::create("github.com", "GitHub", b"user-2", "octo2", "").unwrap();
+        save(&mut vault, &other);
+        let found = vault.passkeys("github.com");
+        assert_eq!((found.len(), found[0].1.user_name.as_str()), (1, "octo2"));
+
+        let card = ItemDraft::from_item(vault.item("c2").unwrap());
+        assert!(vault.build_passkey_request(&card, &other).is_err());
+    }
     #[test]
     fn clone_is_a_new_item_with_its_own_key() {
         let key = SymmetricKey::generate();
@@ -1388,5 +1555,16 @@ mod tests {
         let rewrapped = org_key.decrypt_key(body["key"].as_str().unwrap()).unwrap();
         assert_eq!(rewrapped.to_bytes(), item_key.to_bytes());
         assert!(vault.build_share_request("c2", "nope").is_err());
+    }
+
+    #[test]
+    fn moving_item_rejects_legacy_null_key_attachment() {
+        let (user_key, org_key) = (SymmetricKey::generate(), SymmetricKey::generate());
+        let mut sync = org_sync(&user_key, &org_key);
+        sync["ciphers"][0]["attachments"] = json!([{
+            "id": "a1", "fileName": user_key.encrypt_str("old.txt").unwrap(), "key": null, "size": 5
+        }]);
+        let vault = Vault::from_sync(user_key, &sync).unwrap();
+        assert!(matches!(vault.build_share_request("c1", "o1"), Err(Error::Unsupported(_))));
     }
 }

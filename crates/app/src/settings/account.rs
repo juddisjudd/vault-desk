@@ -34,6 +34,8 @@ pub(super) struct PasswordInputs {
     new: Entity<InputState>,
     confirm: Entity<InputState>,
     hint: Entity<InputState>,
+    strength: Option<health::Strength>,
+    strength_task: Option<Task<()>>,
 }
 
 impl PasswordInputs {
@@ -42,9 +44,24 @@ impl PasswordInputs {
             cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(placeholder))
         };
         let new = masked("New master password", window, cx);
-        let sub = cx.subscribe(&new, |_, _, ev: &InputEvent, cx| {
+        let sub = cx.subscribe(&new, |this, input, ev: &InputEvent, cx| {
             if let InputEvent::Change = ev {
-                cx.notify();
+                let value = input.read(cx).value().to_string();
+                if value.is_empty() {
+                    this.password.strength_task = None;
+                    this.password.strength = None;
+                    cx.notify();
+                    return;
+                }
+                let email = this.email.clone();
+                let compute = cx.background_spawn(async move { health::strength(&value, &[&email]) });
+                this.password.strength_task = Some(cx.spawn(async move |this, cx| {
+                    let strength = compute.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.password.strength = strength;
+                        cx.notify();
+                    });
+                }));
             }
         });
         let inputs = Self {
@@ -52,6 +69,8 @@ impl PasswordInputs {
             new,
             confirm: masked("Confirm new master password", window, cx),
             hint: cx.new(|cx| InputState::new(window, cx).placeholder("Hint (optional, replaces your current hint)")),
+            strength: None,
+            strength_task: None,
         };
         (inputs, sub)
     }
@@ -82,6 +101,8 @@ impl SettingsPage {
             for input in [&self.password.current, &self.password.new, &self.password.confirm] {
                 input.update(cx, |s, cx| s.set_value("", window, cx));
             }
+            self.password.strength = None;
+            self.password.strength_task = None;
         }
         self.password_ui = ui;
         cx.notify();
@@ -169,7 +190,7 @@ impl SettingsPage {
         if !open {
             return v_flex().px_4().py_3().child(header).into_any_element();
         }
-        let strength = health::strength(&self.password.new.read(cx).value(), &[&self.email]);
+        let strength = self.password.strength;
         let requirements = state::policies(cx).master_password.as_ref().map(|p| p.requirements()).unwrap_or_default();
         let error = match &self.password_ui {
             PasswordUi::Error(e) => Some(e.clone()),

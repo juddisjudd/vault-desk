@@ -21,6 +21,19 @@ pub struct Release {
     pub signature_url: String,
 }
 
+fn safe_installer_name(name: &str) -> bool {
+    name.ends_with("-setup-x64.exe")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains(':')
+        && !name.contains("..")
+        && std::path::Path::new(name).file_name().and_then(|f| f.to_str()) == Some(name)
+}
+
+fn https_url(url: &str) -> bool {
+    url.starts_with("https://")
+}
+
 fn agent() -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build();
     ureq::Agent::config_builder()
@@ -55,14 +68,18 @@ fn parse_release(body: &Value, current: &semver::Version) -> Option<Release> {
     let installer_name = assets
         .iter()
         .filter_map(|a| a.get("name").and_then(Value::as_str))
-        .find(|n| n.ends_with("-setup-x64.exe"))?
+        .find(|n| safe_installer_name(n))?
         .to_string();
+    let installer_url = url_of(&installer_name).filter(|u| https_url(u))?;
+    let signature_url = url_of(&format!("{installer_name}.sig")).filter(|u| https_url(u))?;
+    let page_url =
+        body.get("html_url").and_then(Value::as_str).filter(|u| https_url(u)).unwrap_or_default().to_string();
     Some(Release {
-        installer_url: url_of(&installer_name)?,
-        signature_url: url_of(&format!("{installer_name}.sig"))?,
+        installer_url,
+        signature_url,
         installer_name,
         notes: body.get("body").and_then(Value::as_str).unwrap_or_default().to_string(),
-        page_url: body.get("html_url").and_then(Value::as_str).unwrap_or_default().to_string(),
+        page_url,
         version,
     })
 }
@@ -100,6 +117,12 @@ pub fn verify(installer: &[u8], signature_b64: &str, key: &VerifyingKey) -> Resu
 }
 
 pub fn download_verified(release: &Release, public_key_b64: &str, dir: &Path) -> Result<PathBuf> {
+    if !safe_installer_name(&release.installer_name) {
+        return Err(Error::Protocol("the release installer name is invalid".into()));
+    }
+    if !https_url(&release.installer_url) || !https_url(&release.signature_url) {
+        return Err(Error::Protocol("the release download URLs must use https://".into()));
+    }
     let key = parse_public_key(public_key_b64)?;
     let agent = agent();
     let signature = agent

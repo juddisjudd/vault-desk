@@ -9,6 +9,7 @@ use crate::crypto::{KdfParams, derive_password_key};
 use crate::error::{Error, Result};
 use crate::importers::{self, host_of};
 use crate::json::str_field;
+use crate::passkey::Passkey;
 use crate::vault::{
     Collection, CustomField, CustomFieldKind, Folder, ItemDraft, ItemKind, PasswordHistoryEntry, UriEntry, Vault,
     VaultItem,
@@ -53,19 +54,22 @@ pub struct ExportSet {
     folders: Vec<Folder>,
     collections: Vec<Collection>,
     items: Vec<VaultItem>,
+    passkeys: HashMap<String, Vec<Passkey>>,
     pub skipped: usize,
 }
 
 impl ExportSet {
     pub fn personal(vault: &Vault) -> Self {
-        let items = vault.items.iter().filter(|i| i.org_id.is_none() && !i.deleted && !i.decrypt_failed);
-        Self {
-            org_id: None,
-            folders: vault.folders.clone(),
-            collections: Vec::new(),
-            items: items.cloned().collect(),
-            skipped: 0,
-        }
+        let active: Vec<&VaultItem> = vault.items.iter().filter(|i| i.org_id.is_none() && !i.deleted).collect();
+        let skipped = active.iter().filter(|i| i.decrypt_failed).count();
+        let items: Vec<VaultItem> = active.into_iter().filter(|i| !i.decrypt_failed).cloned().collect();
+        let passkeys = items
+            .iter()
+            .filter(|i| i.passkey_count > 0)
+            .map(|i| (i.id.clone(), vault.item_passkeys(&i.id)))
+            .filter(|(_, p)| !p.is_empty())
+            .collect();
+        Self { org_id: None, folders: vault.folders.clone(), collections: Vec::new(), items, passkeys, skipped }
     }
 
     pub fn organization(vault: &Vault, org_id: &str, response: &Value) -> Result<Self> {
@@ -73,11 +77,21 @@ impl ExportSet {
             let v = response.get(key);
             v.and_then(|v| v.get("data")).or(v).and_then(Value::as_array).cloned().unwrap_or_default()
         };
-        let (collections, items) = vault.decrypt_org_listing(org_id, &list("collections"), &list("ciphers"))?;
-        let total = items.len();
-        let items: Vec<VaultItem> = items.into_iter().filter(|i| !i.deleted && !i.decrypt_failed).collect();
-        let failed = total - items.len();
-        Ok(Self { org_id: Some(org_id.into()), folders: Vec::new(), collections, items, skipped: failed })
+        let raw_ciphers = list("ciphers");
+        let (collections, all_items) = vault.decrypt_org_listing(org_id, &list("collections"), &raw_ciphers)?;
+        let active: Vec<VaultItem> = all_items.into_iter().filter(|i| !i.deleted).collect();
+        let skipped = active.iter().filter(|i| i.decrypt_failed).count();
+        let items: Vec<VaultItem> = active.into_iter().filter(|i| !i.decrypt_failed).collect();
+        let passkeys = raw_ciphers
+            .iter()
+            .filter(|c| str_field(c, "organizationId").as_deref() == Some(org_id))
+            .filter_map(|c| {
+                let id = str_field(c, "id")?;
+                let list = vault.decrypt_passkeys_from_raw(c);
+                (!list.is_empty()).then_some((id, list))
+            })
+            .collect();
+        Ok(Self { org_id: Some(org_id.into()), folders: Vec::new(), collections, items, passkeys, skipped })
     }
 
     pub fn len(&self) -> usize {
@@ -93,7 +107,7 @@ fn opt(s: &str) -> Value {
     if s.is_empty() { Value::Null } else { Value::String(s.to_string()) }
 }
 
-fn item_to_json(item: &VaultItem, org_id: Option<&str>) -> Value {
+fn item_to_json(item: &VaultItem, org_id: Option<&str>, passkeys: &[Passkey]) -> Value {
     let mut obj = Map::new();
     obj.insert("id".into(), json!(item.id));
     obj.insert("organizationId".into(), json!(org_id));
@@ -112,7 +126,8 @@ fn item_to_json(item: &VaultItem, org_id: Option<&str>) -> Value {
         ItemKind::Login => {
             let uris: Vec<Value> = item.uris.iter().map(|u| json!({ "match": u.match_type, "uri": u.uri })).collect();
             section.insert("uris".into(), Value::Array(uris));
-            section.insert("fido2Credentials".into(), json!([]));
+            let creds: Vec<Value> = passkeys.iter().map(Passkey::to_plain_json).collect();
+            section.insert("fido2Credentials".into(), Value::Array(creds));
         }
         ItemKind::SecureNote => {
             section.insert("type".into(), json!(0));
@@ -157,7 +172,8 @@ fn custom_kind(code: u64) -> CustomFieldKind {
 
 pub fn export_json_value(set: &ExportSet) -> Value {
     let org_id = set.org_id.as_deref();
-    let items: Vec<Value> = set.items.iter().map(|i| item_to_json(i, org_id)).collect();
+    let items: Vec<Value> =
+        set.items.iter().map(|i| item_to_json(i, org_id, set.passkeys.get(&i.id).map_or(&[], Vec::as_slice))).collect();
     match org_id {
         Some(org_id) => {
             let collections: Vec<Value> = set
@@ -294,6 +310,11 @@ fn draft_from_json(item: &Value) -> Option<ItemDraft> {
                 d.uris.push(UriEntry { uri, match_type: u.get("match").and_then(Value::as_u64).map(|m| m as u8) });
             }
         }
+        for p in section.and_then(|s| s.get("fido2Credentials")).and_then(Value::as_array).into_iter().flatten() {
+            if let Ok(passkey) = Passkey::from_plain_json(p) {
+                d.passkeys.push(passkey);
+            }
+        }
     }
     for f in item.get("fields").and_then(Value::as_array).into_iter().flatten() {
         d.fields.push(CustomField {
@@ -360,6 +381,7 @@ fn bundle_from_account_json(root: &Value, vault: &Vault) -> Result<ImportBundle>
                 let mut draft = ItemDraft::from_item(&item);
                 draft.id = None;
                 draft.password_history = item.password_history.clone();
+                draft.passkeys = vault.decrypt_passkeys_from_raw(raw);
                 let folder = item.folder_id.as_ref().and_then(|id| folder_index.get(id).copied());
                 items.push(ImportItem { draft, folder });
             }
@@ -378,12 +400,20 @@ fn parse_json(root: Value, password: Option<&str>, vault: &Vault) -> Result<Pars
         return bundle_from_account_json(&root, vault).map(Parsed::Ready);
     }
     let Some(password) = password.filter(|p| !p.is_empty()) else { return Ok(Parsed::NeedsPassword) };
-    let kdf = KdfParams {
-        kdf: root.get("kdfType").and_then(Value::as_u64).unwrap_or(0) as u8,
-        iterations: root.get("kdfIterations").and_then(Value::as_u64).unwrap_or(600_000) as u32,
-        memory: root.get("kdfMemory").and_then(Value::as_u64).map(|v| v as u32),
-        parallelism: root.get("kdfParallelism").and_then(Value::as_u64).map(|v| v as u32),
+    let kdf_type = u8::try_from(root.get("kdfType").and_then(Value::as_u64).unwrap_or(0))
+        .map_err(|_| Error::Crypto("invalid KDF type in export".into()))?;
+    let iterations = u32::try_from(root.get("kdfIterations").and_then(Value::as_u64).unwrap_or(600_000))
+        .map_err(|_| Error::Crypto("invalid KDF iterations in export".into()))?;
+    let memory = match root.get("kdfMemory").and_then(Value::as_u64) {
+        Some(v) => Some(u32::try_from(v).map_err(|_| Error::Crypto("invalid Argon2 memory in export".into()))?),
+        None => None,
     };
+    let parallelism = match root.get("kdfParallelism").and_then(Value::as_u64) {
+        Some(v) => Some(u32::try_from(v).map_err(|_| Error::Crypto("invalid Argon2 parallelism in export".into()))?),
+        None => None,
+    };
+    let kdf = KdfParams { kdf: kdf_type, iterations, memory, parallelism };
+    kdf.validate()?;
     let salt = str_field(&root, "salt").ok_or_else(|| Error::Protocol("the export has no salt".into()))?;
     let key = derive_password_key(password, &salt, &kdf)?;
     let check = str_field(&root, "encKeyValidation_DO_NOT_EDIT").unwrap_or_default();
@@ -672,5 +702,33 @@ mod tests {
         assert_eq!(bundle.items.len(), 3);
         let other = Vault::from_sync(SymmetricKey::generate(), &json!({ "profile": {} })).unwrap();
         assert!(parse(file.to_string().as_bytes(), None, &other).is_err());
+    }
+
+    #[test]
+    fn passkeys_survive_json_export_and_import() {
+        let (key, mut v) = vault();
+        let passkey = Passkey::create("github.com", "GitHub", b"u1", "octo", "Octo").unwrap();
+        let draft = ItemDraft::from_item(v.item("c1").unwrap());
+        let mut body = v.build_passkey_request(&draft, &passkey).unwrap();
+        body["id"] = json!("c1");
+        v.upsert_raw_cipher(body);
+
+        let exported = export(&ExportSet::personal(&v), ExportFormat::Json, None, &KdfParams::default()).unwrap();
+        let bundle = ready(parse(exported.as_bytes(), None, &v).unwrap());
+        let gh = bundle.items.iter().find(|i| i.draft.name == "GitHub").unwrap();
+        assert_eq!(gh.draft.passkeys.len(), 1);
+        assert_eq!(gh.draft.passkeys[0].credential_id, passkey.credential_id);
+
+        let req = build_import_request(&v, &bundle).unwrap();
+        let raw_gh = req["ciphers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| {
+                let ck = key.decrypt_key(c["key"].as_str().unwrap()).unwrap();
+                ck.decrypt_str(c["name"].as_str().unwrap()).ok().as_deref() == Some("GitHub")
+            })
+            .unwrap();
+        assert_eq!(raw_gh["login"]["fido2Credentials"].as_array().unwrap().len(), 1);
     }
 }

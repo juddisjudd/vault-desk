@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 
 mod account;
 mod autotype;
+mod passkeys;
 mod ssh;
 
 pub use account::{DevicesUi, PasswordUi};
@@ -59,6 +60,7 @@ pub enum SettingsEvent {
     ImportPick,
     ImportPassword(Zeroizing<String>),
     ImportConfirm,
+    ImportCancel,
     EnablePin {
         pin: Zeroizing<String>,
         ask_on_start: bool,
@@ -118,6 +120,9 @@ pub struct SettingsPage {
     pin: Option<bool>,
     hello: bool,
     hello_busy: bool,
+    passkey_provider: Option<Result<crate::passkey_pipe::ProviderState, String>>,
+    passkey_busy: bool,
+    passkey_gen: u64,
     password: account::PasswordInputs,
     password_ui: PasswordUi,
     devices_ui: DevicesUi,
@@ -197,6 +202,9 @@ impl SettingsPage {
             pin: state::store(cx).load_account().ok().flatten().and_then(|a| a.pin).map(|p| p.ask_on_start),
             hello: state::store(cx).hello_unlock().is_some(),
             hello_busy: false,
+            passkey_provider: None,
+            passkey_busy: false,
+            passkey_gen: 0,
             password,
             password_ui: PasswordUi::Closed,
             devices_ui: DevicesUi::Idle,
@@ -343,7 +351,7 @@ impl SettingsPage {
     }
 
     pub fn set_export_ui(&mut self, ui: ExportUi, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(ui, ExportUi::Done(_)) {
+        if matches!(ui, ExportUi::Done(_) | ExportUi::Closed) {
             for input in [&self.export_password, &self.export_confirm, &self.master_password] {
                 input.update(cx, |s, cx| s.set_value("", window, cx));
             }
@@ -353,12 +361,12 @@ impl SettingsPage {
     }
 
     pub fn set_import_ui(&mut self, ui: ImportUi, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(ui, ImportUi::NeedsPassword(_)) {
-            self.import_password.update(cx, |s, cx| {
-                s.set_value("", window, cx);
+        self.import_password.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            if matches!(ui, ImportUi::NeedsPassword(_)) {
                 s.focus(window, cx);
-            });
-        }
+            }
+        });
         self.import_ui = ui;
         cx.notify();
     }
@@ -433,9 +441,9 @@ impl SettingsPage {
                     .small()
                     .label(if open { "Cancel" } else { "Export…" })
                     .disabled(none || self.export_ui == ExportUi::Working)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.export_ui = if open { ExportUi::Closed } else { ExportUi::Open };
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        let next = if open { ExportUi::Closed } else { ExportUi::Open };
+                        this.set_export_ui(next, window, cx);
                     })),
             );
         if !open {
@@ -579,9 +587,9 @@ impl SettingsPage {
                         .justify_end()
                         .gap_2()
                         .child(btn("import-cancel").ghost().small().label("Cancel").on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.import_ui = ImportUi::Idle;
-                                cx.notify();
+                            |this, _: &ClickEvent, window, cx| {
+                                this.set_import_ui(ImportUi::Idle, window, cx);
+                                cx.emit(SettingsEvent::ImportCancel);
                             },
                         )))
                         .child(
@@ -858,6 +866,7 @@ pub enum Section {
     Connection,
     Account,
     Devices,
+    Passkeys,
     SshAgent,
     Autotype,
     About,
@@ -873,6 +882,7 @@ impl Section {
             Section::Security,
             Section::Appearance,
             Section::Transfer,
+            Section::Passkeys,
             Section::SshAgent,
             Section::Autotype,
             Section::Connection,
@@ -892,6 +902,7 @@ impl Section {
             Section::Connection => "Connection",
             Section::Account => "Account",
             Section::Devices => "Devices",
+            Section::Passkeys => "Passkeys",
             Section::SshAgent => "SSH agent",
             Section::Autotype => "Autotype",
             Section::About => "About",
@@ -907,6 +918,7 @@ impl Section {
             Section::Connection => Ico::Server,
             Section::Account => Ico::User,
             Section::Devices => Ico::MonitorSmartphone,
+            Section::Passkeys => Ico::FingerprintPattern,
             Section::SshAgent => Ico::KeyRound,
             Section::Autotype => Ico::Keyboard,
             Section::About => Ico::Info,
@@ -1077,6 +1089,7 @@ impl SettingsPage {
                 vec![row(self.email.clone(), Some(synced), actions, cx), self.render_password(cx)]
             }
             Section::Devices => self.render_devices(cx),
+            Section::Passkeys => self.render_passkeys(cx),
             Section::SshAgent => self.render_ssh_agent(cx),
             Section::Autotype => self.render_autotype(cx),
             Section::About => self.render_about(cx),
@@ -1165,6 +1178,9 @@ impl SettingsPage {
                         this.section = section;
                         if section == Section::Devices {
                             this.load_devices(cx);
+                        }
+                        if section == Section::Passkeys {
+                            this.load_passkey_state(cx);
                         }
                         cx.notify();
                     }))

@@ -21,8 +21,8 @@ mod imp {
         VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, MSG, PostThreadMessageW,
-        SetForegroundWindow, WM_HOTKEY, WM_QUIT,
+        GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, MSG, PM_NOREMOVE, PeekMessageW,
+        PostThreadMessageW, SetForegroundWindow, WM_HOTKEY, WM_QUIT,
     };
 
     use super::{AutotypeShortcut, Key, Target};
@@ -38,8 +38,15 @@ mod imp {
 
     impl Drop for Hotkey {
         fn drop(&mut self) {
-            unsafe { PostThreadMessageW(self.thread, WM_QUIT, 0, 0) };
-            if let Some(handle) = self.handle.take() {
+            let mut posted = false;
+            for _ in 0..10 {
+                if unsafe { PostThreadMessageW(self.thread, WM_QUIT, 0, 0) } != 0 {
+                    posted = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if posted && let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
         }
@@ -75,8 +82,9 @@ mod imp {
                 let _ = ready.send(Err(GetLastError()));
                 return;
             }
-            let _ = ready.send(Ok(GetCurrentThreadId()));
             let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+            let _ = ready.send(Ok(GetCurrentThreadId()));
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 if msg.message == WM_HOTKEY
                     && let Some(target) = foreground()

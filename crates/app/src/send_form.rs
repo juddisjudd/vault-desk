@@ -171,6 +171,9 @@ impl SendForm {
     fn set_kind(&mut self, kind: SendKind, cx: &mut Context<Self>) {
         if self.is_new && self.base.kind != kind {
             self.base.kind = kind;
+            if kind != SendKind::File {
+                self.picked = None;
+            }
             self.error = None;
             cx.notify();
         }
@@ -228,7 +231,9 @@ impl SendForm {
             Some(NEVER) | None => draft.expiration_date = None,
             Some(hours) => draft.expiration_date = Some(after(hours)),
         }
-        if let Some(file) = &self.picked {
+        if draft.kind == SendKind::File
+            && let Some(file) = &self.picked
+        {
             draft.file_name = file.name.clone();
             if draft.name.is_empty() {
                 draft.name = file.name.clone();
@@ -248,7 +253,11 @@ impl SendForm {
         match self.collect(Timestamp::now(), cx) {
             Ok(draft) => {
                 self.error = None;
-                let file = if self.is_new { self.picked.as_ref().map(|f| f.path.clone()) } else { None };
+                let file = if self.is_new && draft.kind == SendKind::File {
+                    self.picked.as_ref().map(|f| f.path.clone())
+                } else {
+                    None
+                };
                 cx.emit(SendFormEvent::Save { draft: Box::new(draft), file });
             }
             Err(message) => {

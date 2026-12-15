@@ -14,6 +14,8 @@ mod icons;
 mod item_form;
 mod live_sync;
 mod login;
+mod passkey_pipe;
+mod pipe_server;
 mod platform;
 mod quick_unlock;
 mod security_key;

@@ -3,6 +3,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{EncString, SymmetricKey, derive_master_key, stretch_secret};
 use crate::error::{Error, Result};
@@ -38,7 +39,7 @@ pub fn wrap_with_pin(user_key: &SymmetricKey, pin: &str, account: &AccountState)
 
 pub fn rewrap_saved_pin(user_key: &SymmetricKey, account: &AccountState) -> Result<Option<String>> {
     let Some(setup) = &account.pin else { return Ok(None) };
-    let pin = user_key.decrypt_str(&setup.protected_pin)?;
+    let pin = Zeroizing::new(user_key.decrypt_str(&setup.protected_pin)?);
     wrap_with_pin(user_key, &pin, account).map(Some)
 }
 
@@ -56,8 +57,10 @@ pub fn new_hello_challenge() -> Vec<u8> {
 }
 
 fn hello_key(signature: &[u8]) -> SymmetricKey {
-    let digest: [u8; 32] = Sha256::new().chain_update(HELLO_CONTEXT).chain_update(signature).finalize().into();
-    stretch_secret(digest)
+    let mut digest: [u8; 32] = Sha256::new().chain_update(HELLO_CONTEXT).chain_update(signature).finalize().into();
+    let key = stretch_secret(digest);
+    digest.zeroize();
+    key
 }
 
 impl HelloUnlock {
@@ -73,7 +76,7 @@ impl HelloUnlock {
     }
 
     pub fn unwrap(&self, signature: &[u8]) -> Result<SymmetricKey> {
-        let bytes = EncString::parse(&self.wrapped_key)?.decrypt_bytes(&hello_key(signature))?;
+        let bytes = Zeroizing::new(EncString::parse(&self.wrapped_key)?.decrypt_bytes(&hello_key(signature))?);
         SymmetricKey::from_bytes(&bytes)
     }
 }
@@ -115,6 +118,7 @@ mod tests {
             protected_user_key: String::new(),
             last_sync: None,
             pin: None,
+            pin_failures: 0,
         }
     }
 

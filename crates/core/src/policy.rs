@@ -32,21 +32,22 @@ pub struct GeneratorPolicy {
 
 impl GeneratorPolicy {
     fn merge(&mut self, data: &Value) {
-        let num = |key: &str| data.get(key).and_then(Value::as_u64).unwrap_or(0) as usize;
+        let num =
+            |key: &str, max: usize| data.get(key).and_then(Value::as_u64).map_or(0, |v| v.min(max as u64) as usize);
         let flag = |key: &str| data.get(key).and_then(Value::as_bool).unwrap_or(false);
         match data.get("overridePasswordType").or_else(|| data.get("defaultType")).and_then(Value::as_str) {
             Some("password") => self.kind = Some(PasswordKind::Password),
             Some("passphrase") if self.kind.is_none() => self.kind = Some(PasswordKind::Passphrase),
             _ => {}
         }
-        self.min_length = self.min_length.max(num("minLength"));
+        self.min_length = self.min_length.max(num("minLength", crate::generator::MAX_LENGTH));
         self.uppercase |= flag("useUpper");
         self.lowercase |= flag("useLower");
         self.digits |= flag("useNumbers");
         self.symbols |= flag("useSpecial");
-        self.min_digits = self.min_digits.max(num("minNumbers"));
-        self.min_symbols = self.min_symbols.max(num("minSpecial"));
-        self.min_words = self.min_words.max(num("minNumberWords"));
+        self.min_digits = self.min_digits.max(num("minNumbers", crate::generator::MAX_LENGTH));
+        self.min_symbols = self.min_symbols.max(num("minSpecial", crate::generator::MAX_LENGTH));
+        self.min_words = self.min_words.max(num("minNumberWords", crate::generator::MAX_WORDS));
         self.capitalize |= flag("capitalize");
         self.include_number |= flag("includeNumber");
     }
@@ -149,7 +150,7 @@ pub struct Policies {
 
 fn data_of(policy: &Value) -> Value {
     match policy.get("data") {
-        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::Null),
+        Some(Value::String(s)) => serde_json::from_str(s).map(crate::json::normalize_keys).unwrap_or(Value::Null),
         Some(v) => v.clone(),
         None => Value::Null,
     }
@@ -294,5 +295,19 @@ mod tests {
         assert!(mp.unmet("Correct horse 42 battery", 3).is_empty());
         assert_eq!(mp.unmet("Correct horse 42 battery", 2), ["a strength of good or better"]);
         assert!(Policies::from_sync(&policies[..1], &[org("o1", OrgRole::Admin)]).master_password.is_none());
+    }
+
+    #[test]
+    fn stringified_pascal_case_policy_data_is_enforced_and_clamped() {
+        let policies = vec![
+            json!({ "organizationId": "o1", "type": 9, "enabled": true, "data": "{\"Minutes\":15}" }),
+            json!({ "organizationId": "o1", "type": 2, "enabled": true, "data": "{\"MinLength\":9999,\"MinNumbers\":9999,\"MinNumberWords\":999}" }),
+        ];
+        let p = Policies::from_sync(&policies, &[org("o1", OrgRole::User)]);
+        assert_eq!(p.max_vault_timeout, Some(15));
+        let gen_policy = p.generator.unwrap();
+        assert_eq!(gen_policy.min_length, crate::generator::MAX_LENGTH);
+        assert_eq!(gen_policy.min_digits, crate::generator::MAX_LENGTH);
+        assert_eq!(gen_policy.min_words, crate::generator::MAX_WORDS);
     }
 }

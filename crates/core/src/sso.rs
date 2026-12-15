@@ -56,7 +56,11 @@ impl SsoRequest {
             .clone()
             .find_map(|port| {
                 let v4 = TcpListener::bind(("127.0.0.1", port)).ok()?;
-                let v6 = TcpListener::bind(("::1", port)).ok();
+                let v6 = match TcpListener::bind(("::1", port)) {
+                    Ok(listener) => Some(listener),
+                    Err(e) if e.kind() == ErrorKind::AddrNotAvailable => None,
+                    Err(_) => return None,
+                };
                 Some((port, std::iter::once(v4).chain(v6).collect::<Vec<_>>()))
             })
             .ok_or_else(|| {

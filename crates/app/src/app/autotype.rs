@@ -19,6 +19,7 @@ pub(super) struct Autotype {
     targets: async_channel::Sender<Target>,
     hotkey: Option<Hotkey>,
     registered: Option<AutotypeShortcut>,
+    typing: bool,
     _listener: Task<()>,
 }
 
@@ -32,7 +33,7 @@ impl Autotype {
                 }
             }
         });
-        Self { targets, hotkey: None, registered: None, _listener: listener }
+        Self { targets, hotkey: None, registered: None, typing: false, _listener: listener }
     }
 }
 
@@ -194,17 +195,25 @@ impl AppView {
     }
 
     pub(super) fn autotype_item(&mut self, target: Target, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.autotype.typing {
+            return;
+        }
         let Screen::Vault(view) = &self.screen else { return };
         let Some(item) = view.read(cx).vault().item(id).filter(|i| matching::can_type(i)) else { return };
         let keys: Vec<Key> = matching::sequence(item, state::settings(cx).autotype_enter);
+        self.autotype.typing = true;
         let (done, result) = async_channel::bounded(1);
         std::thread::spawn(move || {
             let _ = done.send_blocking(type_keys(target.window, &keys));
         });
-        cx.spawn_in(window, async move |_, cx| {
-            if let Ok(Err(e)) = result.recv().await {
-                let _ = cx.update(|window, cx| window.push_notification(Notification::error(e), cx));
-            }
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = result.recv().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.autotype.typing = false;
+                if let Ok(Err(e)) = outcome {
+                    window.push_notification(Notification::error(e), cx);
+                }
+            });
         })
         .detach();
     }

@@ -1,0 +1,1 @@
+# Bitwarden formats this crate with rustfmt defaults; keeping them makes upstream diffs readable.

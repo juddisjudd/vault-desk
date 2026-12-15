@@ -31,6 +31,7 @@ pub fn clear_if_unchanged(token: &CopyToken, _cx: &mut App) {
     if token.sequence.is_some()
         && raw::seq_num().map(|n| n.get()) == token.sequence
         && let Ok(_guard) = Clipboard::new_attempts(10)
+        && raw::seq_num().map(|n| n.get()) == token.sequence
     {
         let _ = raw::empty();
     }

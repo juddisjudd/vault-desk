@@ -19,6 +19,9 @@ mod protonpass;
 mod roboform;
 
 const MAX_ZIP_ENTRY: u64 = 64 * 1024 * 1024;
+const MAX_ZIP_TOTAL: u64 = 128 * 1024 * 1024;
+const ZIP_ENTRIES: &[&str] =
+    &["export.data", "data.json", "credentials.csv", "securenotes.csv", "payments.csv", "ids.csv", "personalInfo.csv"];
 const LONG_VALUE: usize = 200;
 
 pub(crate) struct Builder {
@@ -97,14 +100,17 @@ pub(crate) fn note(name: &str) -> ItemDraft {
 }
 
 pub(crate) fn set(d: &mut ItemDraft, key: &str, value: impl AsRef<str>) {
-    let value = value.as_ref().trim();
+    let raw = value.as_ref();
+    let value = if key == "password" { raw } else { raw.trim() };
     if !value.is_empty() {
         d.values.insert(key.into(), value.to_string());
     }
 }
 
 pub(crate) fn set_if_empty(d: &mut ItemDraft, key: &str, value: impl AsRef<str>) -> bool {
-    if d.values.contains_key(key) || value.as_ref().trim().is_empty() {
+    let raw = value.as_ref();
+    let empty = if key == "password" { raw.is_empty() } else { raw.trim().is_empty() };
+    if d.values.contains_key(key) || empty {
         return false;
     }
     set(d, key, value);
@@ -247,7 +253,7 @@ pub(crate) fn ssh_key(name: &str, private_key: &str) -> ItemDraft {
 }
 
 pub(crate) fn date_of(seconds: i64) -> String {
-    let seconds = if seconds.abs() >= 1_000_000_000_000 { seconds / 1000 } else { seconds };
+    let seconds = if seconds.unsigned_abs() >= 1_000_000_000_000 { seconds / 1000 } else { seconds };
     jiff::Timestamp::from_second(seconds).map(|t| t.strftime("%Y-%m-%d").to_string()).unwrap_or_default()
 }
 
@@ -290,14 +296,29 @@ impl Zip {
         let bad = |e: zip::result::ZipError| Error::Protocol(format!("not a valid zip file: {e}"));
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(bad)?;
         let mut entries = Vec::new();
+        let mut total = 0u64;
         for i in 0..archive.len() {
             let file = archive.by_index(i).map_err(bad)?;
             if file.is_dir() {
                 continue;
             }
             let name = file.name().map_err(bad)?.replace('\\', "/");
+            let wanted = name
+                .rsplit('/')
+                .next()
+                .is_some_and(|base| ZIP_ENTRIES.iter().any(|allowed| base.eq_ignore_ascii_case(allowed)));
+            if !wanted {
+                continue;
+            }
             let mut data = Vec::new();
-            file.take(MAX_ZIP_ENTRY).read_to_end(&mut data)?;
+            file.take(MAX_ZIP_ENTRY + 1).read_to_end(&mut data)?;
+            if data.len() as u64 > MAX_ZIP_ENTRY {
+                return Err(Error::Protocol(format!("the file {name} in this zip is too large to import")));
+            }
+            total = total.saturating_add(data.len() as u64);
+            if total > MAX_ZIP_TOTAL {
+                return Err(Error::Protocol("this zip export is too large to import".into()));
+            }
             entries.push((name, data));
         }
         Ok(Self { entries })

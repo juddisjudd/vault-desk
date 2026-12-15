@@ -9,7 +9,7 @@ use rand::Rng;
 use rsa::PrivateKey;
 use rsa::pkcs8::DecodePrivateKey;
 use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{Error, Result};
 
@@ -29,6 +29,36 @@ pub struct KdfParams {
 impl KdfParams {
     pub const PBKDF2: u8 = 0;
     pub const ARGON2ID: u8 = 1;
+    pub const MAX_PBKDF2_ITERATIONS: u32 = 5_000_000;
+    pub const MIN_ARGON2_MEMORY_MIB: u32 = 15;
+    pub const MAX_ARGON2_MEMORY_MIB: u32 = 1024;
+    pub const MAX_ARGON2_ITERATIONS: u32 = 100;
+    pub const MAX_ARGON2_PARALLELISM: u32 = 16;
+
+    pub fn validate(&self) -> Result<()> {
+        match self.kdf {
+            Self::PBKDF2 => {
+                if self.iterations == 0 || self.iterations > Self::MAX_PBKDF2_ITERATIONS {
+                    return Err(Error::Crypto(format!("invalid PBKDF2 iterations: {}", self.iterations)));
+                }
+            }
+            Self::ARGON2ID => {
+                let memory = self.memory.ok_or_else(|| Error::Crypto("Argon2 memory missing".into()))?;
+                let parallelism = self.parallelism.ok_or_else(|| Error::Crypto("Argon2 parallelism missing".into()))?;
+                if !(Self::MIN_ARGON2_MEMORY_MIB..=Self::MAX_ARGON2_MEMORY_MIB).contains(&memory) {
+                    return Err(Error::Crypto(format!("invalid Argon2 memory: {memory} MiB")));
+                }
+                if self.iterations == 0 || self.iterations > Self::MAX_ARGON2_ITERATIONS {
+                    return Err(Error::Crypto(format!("invalid Argon2 iterations: {}", self.iterations)));
+                }
+                if parallelism == 0 || parallelism > Self::MAX_ARGON2_PARALLELISM {
+                    return Err(Error::Crypto(format!("invalid Argon2 parallelism: {parallelism}")));
+                }
+            }
+            other => return Err(Error::Crypto(format!("unsupported KDF type {other}"))),
+        }
+        Ok(())
+    }
 }
 
 impl Default for KdfParams {
@@ -65,19 +95,20 @@ pub fn derive_password_key(password: &str, salt: &str, kdf: &KdfParams) -> Resul
 }
 
 fn derive_with_salt(password: &str, email: &str, kdf: &KdfParams) -> Result<MasterKey> {
+    kdf.validate()?;
     let mut out = [0u8; 32];
     match kdf.kdf {
         KdfParams::PBKDF2 => {
-            if kdf.iterations == 0 {
-                return Err(Error::Crypto("PBKDF2 iterations must be positive".into()));
-            }
             pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), email.as_bytes(), kdf.iterations, &mut out);
         }
         KdfParams::ARGON2ID => {
-            let memory_mib = kdf.memory.ok_or_else(|| Error::Crypto("Argon2 memory missing".into()))?;
+            let memory_kib = kdf
+                .memory
+                .and_then(|m| m.checked_mul(1024))
+                .ok_or_else(|| Error::Crypto("invalid Argon2 memory".into()))?;
             let parallelism = kdf.parallelism.ok_or_else(|| Error::Crypto("Argon2 parallelism missing".into()))?;
             let salt = Sha256::digest(email.as_bytes());
-            let params = argon2::Params::new(memory_mib * 1024, kdf.iterations, parallelism, Some(32))
+            let params = argon2::Params::new(memory_kib, kdf.iterations, parallelism, Some(32))
                 .map_err(|e| Error::Crypto(format!("invalid Argon2 parameters: {e}")))?;
             argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
                 .hash_password_into(password.as_bytes(), &salt, &mut out)
@@ -120,10 +151,10 @@ impl MasterKey {
 
     pub fn decrypt_user_key(&self, protected: &str) -> Result<SymmetricKey> {
         let enc = EncString::parse(protected)?;
-        let bytes = match enc.kind {
+        let bytes = Zeroizing::new(match enc.kind {
             0 => enc.decrypt_bytes(&self.as_legacy_key())?,
             _ => enc.decrypt_bytes(&self.stretch())?,
-        };
+        });
         SymmetricKey::from_bytes(&bytes).map_err(|_| Error::WrongPassword)
     }
 }
@@ -155,12 +186,12 @@ impl SymmetricKey {
         key
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
         let mut v = self.enc.to_vec();
         if let Some(mac) = &self.mac {
             v.extend_from_slice(mac);
         }
-        v
+        Zeroizing::new(v)
     }
 
     fn encrypt_parts(&self, plaintext: &[u8]) -> Result<([u8; 16], Vec<u8>, Vec<u8>)> {
@@ -211,7 +242,7 @@ impl SymmetricKey {
     }
 
     pub fn decrypt_key(&self, enc: &str) -> Result<SymmetricKey> {
-        let bytes = EncString::parse(enc)?.decrypt_bytes(self)?;
+        let bytes = Zeroizing::new(EncString::parse(enc)?.decrypt_bytes(self)?);
         SymmetricKey::from_bytes(&bytes)
     }
 }
@@ -253,13 +284,20 @@ impl EncString {
         if self.iv.len() != 16 {
             return Err(Error::Crypto("invalid IV length".into()));
         }
-        if let (Some(tag), Some(mac_key)) = (&self.mac, &key.mac) {
-            let mut mac = <HmacSha256 as KeyInit>::new_from_slice(mac_key).expect("HMAC accepts any key length");
-            mac.update(&self.iv);
-            mac.update(&self.data);
-            mac.verify_slice(tag).map_err(|_| Error::MacMismatch)?;
-        } else if self.kind == 2 {
-            return Err(Error::Crypto("missing MAC for authenticated encryption".into()));
+        match (self.kind, &self.mac, &key.mac) {
+            (2, Some(tag), Some(mac_key)) => {
+                let mut mac = <HmacSha256 as KeyInit>::new_from_slice(mac_key).expect("HMAC accepts any key length");
+                mac.update(&self.iv);
+                mac.update(&self.data);
+                mac.verify_slice(tag).map_err(|_| Error::MacMismatch)?;
+            }
+            (0, None, None) => {}
+            (0, _, Some(_)) => {
+                return Err(Error::Crypto("unauthenticated ciphertext rejected for authenticated key".into()));
+            }
+            _ => {
+                return Err(Error::Crypto("missing MAC for authenticated encryption".into()));
+            }
         }
         let iv: [u8; 16] = self.iv.as_slice().try_into().expect("checked length");
         Aes256CbcDec::new(&key.enc.into(), &iv.into())
@@ -282,12 +320,12 @@ impl EncString {
 }
 
 pub fn decrypt_private_key(user_key: &SymmetricKey, protected: &str) -> Result<PrivateKey> {
-    let der = EncString::parse(protected)?.decrypt_bytes(user_key)?;
+    let der = Zeroizing::new(EncString::parse(protected)?.decrypt_bytes(user_key)?);
     PrivateKey::from_pkcs8_der(&der).map_err(|e| Error::Crypto(format!("invalid private key: {e}")))
 }
 
 pub fn decrypt_org_key(private_key: &PrivateKey, enc: &str) -> Result<SymmetricKey> {
-    let bytes = EncString::parse(enc)?.decrypt_with_private_key(private_key)?;
+    let bytes = Zeroizing::new(EncString::parse(enc)?.decrypt_with_private_key(private_key)?);
     SymmetricKey::from_bytes(&bytes)
 }
 
@@ -384,5 +422,20 @@ mod tests {
     fn wrong_key_is_rejected() {
         let enc = SymmetricKey::generate().encrypt_str("secret").unwrap();
         assert!(SymmetricKey::generate().decrypt_str(&enc).is_err());
+    }
+
+    #[test]
+    fn rejects_mac_downgrade_and_extreme_kdf() {
+        let key = SymmetricKey::generate();
+        let enc = key.encrypt_str("secret").unwrap();
+        let parts: Vec<&str> = enc.strip_prefix("2.").unwrap().split('|').collect();
+        let downgraded = format!("0.{}|{}", parts[0], parts[1]);
+        assert!(key.decrypt_str(&downgraded).is_err());
+
+        let overflow =
+            KdfParams { kdf: KdfParams::ARGON2ID, iterations: 3, memory: Some(4_194_304), parallelism: Some(4) };
+        assert!(overflow.validate().is_err());
+        let huge_pbkdf2 = KdfParams { kdf: KdfParams::PBKDF2, iterations: 10_000_000, memory: None, parallelism: None };
+        assert!(huge_pbkdf2.validate().is_err());
     }
 }

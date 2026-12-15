@@ -46,13 +46,18 @@ pub fn keycap(keys: &'static str, cx: &App) -> Div {
 }
 
 pub fn dialog_title(title: impl Into<SharedString>) -> impl IntoElement {
+    dialog_title_on_close(title, |_, _| {})
+}
+
+pub fn dialog_title_on_close(
+    title: impl Into<SharedString>,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     h_flex().w_full().justify_between().items_center().child(title.into()).child(
-        btn("dialog-close")
-            .ghost()
-            .xsmall()
-            .icon(icon(Ico::X))
-            .tooltip("Close")
-            .on_click(|_, window, cx| window.close_dialog(cx)),
+        btn("dialog-close").ghost().xsmall().icon(icon(Ico::X)).tooltip("Close").on_click(move |_, window, cx| {
+            on_close(window, cx);
+            window.close_dialog(cx);
+        }),
     )
 }
 
@@ -128,7 +133,11 @@ pub fn copy_value(label: &str, value: &str, sensitive: bool, window: &mut Window
     }
     let clear_after = state::settings(cx).clipboard_clear_seconds;
     let token = if sensitive {
-        clipboard::write_secret(value, cx)
+        let Some(token) = clipboard::write_secret(value, cx) else {
+            window.push_notification(Notification::error("Could not copy to the clipboard."), cx);
+            return;
+        };
+        Some(token)
     } else {
         cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
         None

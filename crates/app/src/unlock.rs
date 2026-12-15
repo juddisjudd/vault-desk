@@ -80,6 +80,9 @@ impl UnlockView {
     }
 
     fn use_pin(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.hello_busy {
+            return;
+        }
         self.use_pin = on && self.pin_key.is_some();
         self.error = None;
         let input = if self.use_pin { &self.pin } else { &self.password };
@@ -286,9 +289,16 @@ impl Render for UnlockView {
                             .gap_2()
                             .when_some(switch_label, |el, label| {
                                 let to_pin = !self.use_pin;
-                                el.child(btn("switch-secret").ghost().small().label(label).on_click(cx.listener(
-                                    move |this, _: &ClickEvent, window, cx| this.use_pin(to_pin, window, cx),
-                                )))
+                                el.child(
+                                    btn("switch-secret")
+                                        .ghost()
+                                        .small()
+                                        .label(label)
+                                        .disabled(self.busy || self.hello_busy)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                            this.use_pin(to_pin, window, cx)
+                                        })),
+                                )
                             })
                             .child(
                                 btn("logout")

@@ -18,7 +18,7 @@ pub enum SystemEvent {
 mod imp {
     use std::cell::RefCell;
     use std::io::{Read, Write};
-    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -36,12 +36,14 @@ mod imp {
     };
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
     };
-    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_INBOUND;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Power::RegisterSuspendResumeNotification;
     use windows_sys::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
@@ -78,20 +80,22 @@ mod imp {
     }
 
     pub fn process_name(pid: u32) -> String {
+        process_path(pid)
+            .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .unwrap_or_default()
+    }
+
+    pub fn process_path(pid: u32) -> Option<std::path::PathBuf> {
         unsafe {
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if process.is_null() {
-                return String::new();
+                return None;
             }
             let mut buf = [0u16; 1024];
             let mut len = buf.len() as u32;
             let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0;
             CloseHandle(process);
-            if !ok {
-                return String::new();
-            }
-            let path = String::from_utf16_lossy(&buf[..len as usize]);
-            path.rsplit(['\\', '/']).next().unwrap_or_default().to_string()
+            ok.then(|| String::from_utf16_lossy(&buf[..len as usize]).into())
         }
     }
 
@@ -240,7 +244,8 @@ mod imp {
         let suffix = profile.map(|p| format!("-{p}")).unwrap_or_default();
         let mutex_name = wide(&format!("Local\\VaultDesk{suffix}-instance"));
         let event_name = wide(&format!("Local\\VaultDesk{suffix}-show"));
-        let pipe_name = format!(r"\\.\pipe\VaultDesk{suffix}-link");
+        let sid = user_sid().unwrap_or_default();
+        let pipe_name = format!(r"\\.\pipe\VaultDesk-{sid}{suffix}-link");
         unsafe {
             let mutex = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
             if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -269,8 +274,18 @@ mod imp {
     }
 
     fn send_link(pipe_name: &str, link: &str) {
+        let Ok(self_exe) = std::env::current_exe().and_then(|p| p.canonicalize()) else {
+            return;
+        };
         for _ in 0..10 {
             if let Ok(mut pipe) = std::fs::OpenOptions::new().write(true).open(pipe_name) {
+                let mut pid = 0u32;
+                let server_ok = unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle() as _, &mut pid) != 0 }
+                    && process_path(pid).and_then(|p| p.canonicalize().ok()).as_ref() == Some(&self_exe);
+                if !server_ok {
+                    log::error!("refused to send link: pipe owner is not VaultDesk");
+                    return;
+                }
                 let _ = pipe.write_all(link.as_bytes());
                 return;
             }
@@ -280,18 +295,27 @@ mod imp {
     }
 
     fn serve_links(pipe_name: &str, messages: mpsc::Sender<Option<String>>) {
+        let Some(descriptor) = crate::pipe_server::user_only_descriptor() else {
+            log::error!("link pipe: could not build user-only security descriptor");
+            return;
+        };
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0 as _,
+            bInheritHandle: 0,
+        };
         let name = wide(pipe_name);
         loop {
             let pipe = unsafe {
                 CreateNamedPipeW(
                     name.as_ptr(),
-                    PIPE_ACCESS_INBOUND,
+                    PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     1,
                     0,
                     4096,
                     0,
-                    std::ptr::null(),
+                    &attributes,
                 )
             };
             if pipe == INVALID_HANDLE_VALUE {
@@ -469,6 +493,9 @@ mod imp {
 
     pub fn protect_process() -> Result<(), String> {
         Ok(())
+    }
+    pub fn process_path(_: u32) -> Option<std::path::PathBuf> {
+        None
     }
     pub fn process_name(_: u32) -> String {
         String::new()

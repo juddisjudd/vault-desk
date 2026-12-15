@@ -2,20 +2,38 @@ use serde_json::{Map, Value};
 
 pub fn normalize_keys(value: Value) -> Value {
     match value {
-        Value::Object(map) => Value::Object(
-            map.into_iter().map(|(k, v)| (lower_first(&k), normalize_keys(v))).collect::<Map<String, Value>>(),
-        ),
-        Value::Array(items) => Value::Array(items.into_iter().map(normalize_keys).collect()),
+        Value::Object(mut map) => {
+            if map.keys().any(|k| k.as_bytes().first().is_some_and(u8::is_ascii_uppercase)) {
+                Value::Object(
+                    map.into_iter().map(|(k, v)| (lower_first(k), normalize_keys(v))).collect::<Map<String, Value>>(),
+                )
+            } else {
+                for v in map.values_mut() {
+                    let owned = std::mem::replace(v, Value::Null);
+                    *v = normalize_keys(owned);
+                }
+                Value::Object(map)
+            }
+        }
+        Value::Array(mut items) => {
+            for item in &mut items {
+                let owned = std::mem::replace(item, Value::Null);
+                *item = normalize_keys(owned);
+            }
+            Value::Array(items)
+        }
         other => other,
     }
 }
 
-fn lower_first(key: &str) -> String {
-    let mut chars = key.chars();
-    match chars.next() {
-        Some(first) if first.is_ascii_uppercase() => first.to_ascii_lowercase().to_string() + chars.as_str(),
-        _ => key.to_string(),
+fn lower_first(mut key: String) -> String {
+    if let Some(first) = key.as_bytes().first()
+        && first.is_ascii_uppercase()
+    {
+        // ASCII uppercase bytes are single-byte UTF-8 scalars, so mutating byte 0 preserves UTF-8.
+        unsafe { key.as_bytes_mut()[0] = first.to_ascii_lowercase() };
     }
+    key
 }
 
 pub fn str_field(value: &Value, key: &str) -> Option<String> {

@@ -29,17 +29,21 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
 }
 
 pub fn can_type(item: &VaultItem) -> bool {
+    let has_password = item.view_password && !item.value("password").is_empty();
     item.kind == ItemKind::Login
         && !item.deleted
         && !item.is_archived()
         && !item.decrypt_failed
         && !item.reprompt
-        && !(item.value("username").is_empty() && item.value("password").is_empty())
+        && !(item.value("username").is_empty() && !has_password)
 }
 
 fn score(title: &str, item: &VaultItem) -> u8 {
     let mut best = 0;
     for uri in &item.uris {
+        if uri.match_type == Some(5) {
+            continue;
+        }
         let Some(host) = host(&uri.uri) else { continue };
         if contains_word(title, &host) {
             return 3;
@@ -67,7 +71,7 @@ pub fn find<'a>(window_title: &str, items: &'a [VaultItem]) -> Vec<&'a VaultItem
 
 pub fn sequence(item: &VaultItem, press_enter: bool) -> Vec<Key> {
     let username = item.value("username");
-    let password = item.value("password");
+    let password = if item.view_password { item.value("password") } else { "" };
     let mut keys = Vec::new();
     if !username.is_empty() {
         keys.push(Key::Text(username.to_string()));
@@ -144,5 +148,18 @@ mod tests {
         let mut only_user = item.clone();
         only_user.values.remove("password");
         assert_eq!(sequence(&only_user, false), [Key::Text("user0".into())]);
+
+        let mut hidden = item.clone();
+        hidden.view_password = false;
+        assert_eq!(sequence(&hidden, false), [Key::Text("user0".into())]);
+        hidden.values.remove("username");
+        assert!(!can_type(&hidden));
+    }
+
+    #[test]
+    fn never_match_uri_is_skipped() {
+        let mut v = vault(&[("HiddenHost", "https://secret.example.com", "pw", false)]);
+        v.items[0].uris[0].match_type = Some(5);
+        assert!(find("secret.example.com - Chrome", &v.items).is_empty());
     }
 }

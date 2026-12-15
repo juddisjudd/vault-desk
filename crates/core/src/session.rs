@@ -278,9 +278,9 @@ fn finish_login(
     user_key: SymmetricKey,
     resp: LoginResponse,
 ) -> Result<Session> {
-    store.set_secret("refresh-token", &resp.refresh_token)?;
     let sync = api.sync()?;
     let vault = Vault::from_sync(user_key, &sync)?;
+    store.set_secret("refresh-token", &resp.refresh_token)?;
     store.save_cache(&vault.to_cache())?;
     let account = AccountState {
         server_url: api.base_url().to_string(),
@@ -289,6 +289,7 @@ fn finish_login(
         protected_user_key: resp.protected_user_key,
         last_sync: Some(jiff::Timestamp::now().to_string()),
         pin: None,
+        pin_failures: 0,
     };
     store.save_account(&account)?;
     Ok(Session { api, vault, account })

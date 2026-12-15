@@ -19,17 +19,20 @@ fn number(v: Option<&Value>) -> i64 {
 
 fn folder_paths(root: &Value) -> HashMap<String, String> {
     let folders: HashMap<String, (String, String)> = list(root.get("folders"))
-        .map(|f| (str_of(f.get("uuid")), (str_of(f.get("title")), str_of(f.get("parent_uuid")))))
+        .filter_map(|f| {
+            let id = str_of(f.get("uuid"));
+            (!id.is_empty()).then(|| (id, (str_of(f.get("title")), str_of(f.get("parent_uuid")))))
+        })
         .collect();
     folders
         .keys()
         .map(|id| {
             let mut parts = Vec::new();
+            let mut visited = std::collections::HashSet::new();
             let mut current = id.as_str();
-            while let Some((title, parent)) = folders.get(current) {
-                if parts.len() > folders.len() {
-                    break;
-                }
+            while visited.insert(current)
+                && let Some((title, parent)) = folders.get(current)
+            {
                 if !title.trim().is_empty() {
                     parts.push(title.trim().replace(['/', '\\'], "-"));
                 }
@@ -139,5 +142,19 @@ mod tests {
         assert_eq!(card.kind, ItemKind::Card);
         assert_eq!(card.values["expMonth"], "8");
         assert_eq!(card.fields[0].name, "PIN");
+    }
+
+    #[test]
+    fn empty_folder_cycle_terminates_and_passwords_keep_spaces() {
+        let root = json!({
+            "folders": [{}],
+            "items": [{
+                "uuid": "i1", "title": "Spaced", "template_type": "login.default", "category": "login",
+                "fields": [{"label": "Password", "type": "password", "value": " lead and trail ", "sensitive": 1}]
+            }]
+        });
+        let bundle = super::parse(&root);
+        assert_eq!(bundle.items.len(), 1);
+        assert_eq!(bundle.items[0].draft.values["password"], " lead and trail ");
     }
 }

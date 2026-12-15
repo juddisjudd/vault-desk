@@ -7,8 +7,37 @@ use super::{
 use crate::transfer::ImportBundle;
 use crate::vault::{ItemDraft, ItemKind};
 
-const HEADER_WORDS: &[&str] =
-    &["password", "pwd", "notes", "note", "extra", "username", "login", "url", "title", "name"];
+const HEADER_WORDS: &[&str] = &[
+    "password",
+    "pwd",
+    "notes",
+    "note",
+    "extra",
+    "username",
+    "user name",
+    "login",
+    "url",
+    "uri",
+    "website",
+    "title",
+    "name",
+    "email",
+    "folder",
+    "grouping",
+    "comments",
+    "favorite",
+    "type",
+    "reprompt",
+    "fields",
+    "collections",
+    "totp",
+    "otp",
+    "otpauth",
+    "login_uri",
+    "login_username",
+    "login_password",
+    "login_totp",
+];
 
 pub(crate) fn matches_csv(table: &Table) -> bool {
     !HEADER_WORDS.iter().any(|w| table.has(&[w])) && table.raw_rows().next().is_some_and(|r| r.len() >= 6)

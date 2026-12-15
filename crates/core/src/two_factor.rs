@@ -47,6 +47,17 @@ fn web_origin(server_url: &str) -> Result<(String, String)> {
     Ok((format!("{scheme}://{authority}"), host))
 }
 
+fn valid_rp_id(rp_id: &str, host: &str) -> bool {
+    let (rp_id, host) = (rp_id.to_ascii_lowercase(), host.to_ascii_lowercase());
+    if rp_id.is_empty() || host.is_empty() {
+        return false;
+    }
+    if rp_id == host {
+        return true;
+    }
+    rp_id.contains('.') && host.strip_suffix(&rp_id).is_some_and(|prefix| prefix.ends_with('.'))
+}
+
 impl SecurityKeyRequest {
     pub fn from_options(options: &Value, server_url: &str) -> Result<Self> {
         let challenge = options
@@ -55,6 +66,11 @@ impl SecurityKeyRequest {
             .and_then(decode_b64)
             .ok_or_else(|| Error::Protocol("the security key challenge is missing".into()))?;
         let (origin, host) = web_origin(server_url)?;
+        let rp_id = match str_field(options, "rpId") {
+            Some(rp_id) if valid_rp_id(&rp_id, &host) => rp_id.to_ascii_lowercase(),
+            Some(_) => return Err(Error::Protocol("the security key domain does not match this server".into())),
+            None => host,
+        };
         let allow_credentials = options
             .get("allowCredentials")
             .and_then(Value::as_array)
@@ -72,7 +88,7 @@ impl SecurityKeyRequest {
             "crossOrigin": false,
         });
         Ok(Self {
-            rp_id: str_field(options, "rpId").unwrap_or(host),
+            rp_id,
             client_data_json: serde_json::to_vec(&client_data)?,
             allow_credentials,
             timeout_ms: options.get("timeout").and_then(Value::as_u64).map_or(60_000, |t| t.clamp(15_000, 300_000))

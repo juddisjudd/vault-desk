@@ -10,6 +10,7 @@ pub struct AppState {
     pub policies: Policies,
     pub agent_status: ServiceStatus,
     pub autotype_status: ServiceStatus,
+    pub passkey_status: ServiceStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +44,7 @@ pub fn init(root: Store, cx: &mut App) {
         policies: Policies::default(),
         agent_status: ServiceStatus::Off,
         autotype_status: ServiceStatus::Off,
+        passkey_status: ServiceStatus::Off,
     });
 }
 
@@ -115,4 +117,14 @@ pub fn set_account(cx: &mut App, id: &str) -> vault_desk_core::Result<()> {
         }
     });
     Ok(())
+}
+
+pub fn passkey_status(cx: &App) -> &ServiceStatus {
+    &cx.global::<AppState>().passkey_status
+}
+
+pub fn set_passkey_status(cx: &mut App, status: ServiceStatus) {
+    if cx.global::<AppState>().passkey_status != status {
+        cx.update_global::<AppState, _>(|state, _| state.passkey_status = status);
+    }
 }

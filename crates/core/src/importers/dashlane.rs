@@ -1,6 +1,6 @@
 use super::{
     Builder, Row, Table, Zip, add_note, add_uri, item, kv, login, note, note_if_empty, set, set_card_number,
-    set_expiry, split_name,
+    set_expiry, set_if_empty, split_name,
 };
 use crate::error::Result;
 use crate::transfer::ImportBundle;
@@ -20,7 +20,10 @@ enum Kind {
 fn kind(table: &Table) -> Option<Kind> {
     Some(if table.has(&["username", "username2", "username3", "title", "password", "note", "url", "category"]) {
         Kind::Credentials
-    } else if table.starts_with(&["title", "note"]) {
+    } else if table.starts_with(&["title", "note"])
+        && table.headers.len() <= 3
+        && table.headers.get(2).is_none_or(|h| h == "category")
+    {
         Kind::Notes
     } else if table.starts_with(&["type", "account_name"]) {
         Kind::Payments
@@ -165,19 +168,33 @@ fn personal(table: &Table, out: &mut Builder) {
                 &["type", "title", "first_name", "middle_name", "last_name", "login"]
             }
             "email" => {
-                set(&mut d, "email", row.get("email"));
+                if !set_if_empty(&mut d, "email", row.get("email")) {
+                    kv(&mut d, "Email", row.get("email"), false);
+                }
                 &["type", "email"]
             }
             "number" => {
-                set(&mut d, "phone", row.get("phone_number"));
+                if !set_if_empty(&mut d, "phone", row.get("phone_number")) {
+                    kv(&mut d, "Phone", row.get("phone_number"), false);
+                }
                 &["type", "phone_number"]
             }
             "address" => {
-                set(&mut d, "address1", row.get("address"));
-                set(&mut d, "city", row.get("city"));
-                set(&mut d, "state", row.get("state"));
-                set(&mut d, "postalCode", row.get("zip"));
-                set(&mut d, "country", row.get("country"));
+                if d.values.contains_key("address1") {
+                    let parts = ["address", "city", "state", "zip", "country"]
+                        .iter()
+                        .map(|k| row.get(k).trim())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    kv(&mut d, "Address", &parts, false);
+                } else {
+                    set(&mut d, "address1", row.get("address"));
+                    set(&mut d, "city", row.get("city"));
+                    set(&mut d, "state", row.get("state"));
+                    set(&mut d, "postalCode", row.get("zip"));
+                    set(&mut d, "country", row.get("country"));
+                }
                 &["type", "address", "city", "state", "zip", "country"]
             }
             _ => &["type"],

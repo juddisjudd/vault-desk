@@ -45,11 +45,18 @@ fn structured_note(name: &str, extra: &str) -> ItemDraft {
             break;
         }
         if let Some((key, value)) = line.split_once(':')
-            && !value.trim().trim_matches(',').is_empty()
+            && !key.trim().is_empty()
+            && !key.starts_with('-')
         {
             pairs.push((key.trim(), value.trim().to_string()));
+        } else if let Some((_, prev)) = pairs.last_mut() {
+            if !prev.is_empty() {
+                prev.push('\n');
+            }
+            prev.push_str(line);
         }
     }
+    pairs.retain(|(_, value)| !value.trim().trim_matches(',').is_empty());
     let kind = match kind_name.trim() {
         "Credit Card" => ItemKind::Card,
         "Address" => ItemKind::Identity,

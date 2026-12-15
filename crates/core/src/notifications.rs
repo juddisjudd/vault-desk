@@ -235,9 +235,10 @@ fn read_length(data: &[u8]) -> Option<(usize, usize)> {
 fn parse_frames(mut data: &[u8], own_device: &str) -> Vec<HubEvent> {
     let mut events = Vec::new();
     while let Some((length, prefix)) = read_length(data) {
-        let Some(body) = data.get(prefix..prefix + length) else { break };
+        let Some(end) = prefix.checked_add(length) else { break };
+        let Some(body) = data.get(prefix..end) else { break };
         events.extend(decode(body, own_device));
-        data = &data[prefix + length..];
+        data = &data[end..];
     }
     events
 }

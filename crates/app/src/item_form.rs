@@ -86,6 +86,7 @@ pub type FolderSelect = SelectState<SearchableVec<FolderChoice>>;
 pub struct ItemForm {
     base: ItemDraft,
     is_new: bool,
+    view_password: bool,
     name: Entity<InputState>,
     notes: Entity<TextareaState>,
     fields: Vec<(FieldSpec, FieldInput)>,
@@ -98,9 +99,11 @@ pub struct ItemForm {
     favorite: bool,
     reprompt: bool,
     strength: Option<Strength>,
+    strength_task: Option<Task<()>>,
     account_email: String,
     error: Option<SharedString>,
     saving: bool,
+    password_sub: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -135,6 +138,7 @@ fn complete_with(draft: &mut ItemDraft, key: ssh_agent::KeyText) {
 impl ItemForm {
     pub fn new(
         mut draft: ItemDraft,
+        view_password: bool,
         folders: &[Folder],
         context: FormContext,
         account_email: String,
@@ -143,11 +147,19 @@ impl ItemForm {
     ) -> Self {
         let is_new = draft.id.is_none();
         let mut subscriptions = Vec::new();
-        let owner = if is_new && !context.owners.is_empty() {
+        if is_new {
             if draft.org_id.as_ref().is_none_or(|id| !context.owners.iter().any(|o| &o.id == id)) {
-                draft.org_id = (!context.personal_allowed).then(|| context.owners[0].id.clone());
+                draft.org_id =
+                    (!context.personal_allowed).then(|| context.owners.first().map(|o| o.id.clone())).flatten();
                 draft.collection_ids.clear();
             }
+            if let Some(org) = draft.org_id.as_deref() {
+                draft.collection_ids.retain(|id| context.collections.iter().any(|c| c.org_id == org && &c.id == id));
+            } else {
+                draft.collection_ids.clear();
+            }
+        }
+        let owner = if is_new && !context.owners.is_empty() {
             let mut choices = Vec::new();
             if context.personal_allowed {
                 choices.push(FolderChoice::new("", "My vault"));
@@ -204,6 +216,7 @@ impl ItemForm {
             custom: Vec::new(),
             next_id: 0,
             is_new,
+            view_password,
             name,
             notes,
             folder,
@@ -212,13 +225,15 @@ impl ItemForm {
             favorite: draft.favorite,
             reprompt: draft.reprompt,
             strength: None,
+            strength_task: None,
             account_email,
             error: None,
             saving: false,
             base: draft.clone(),
+            password_sub: None,
             _subscriptions: subscriptions,
         };
-        form.fields = Self::build_fields(draft.kind, &draft, window, cx);
+        form.fields = Self::build_fields(draft.kind, &draft, view_password, window, cx);
         form.watch_password(window, cx);
         for uri in &draft.uris {
             form.push_uri(&uri.uri, uri.match_type, window, cx);
@@ -235,13 +250,18 @@ impl ItemForm {
     fn build_fields(
         kind: ItemKind,
         draft: &ItemDraft,
+        view_password: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<(FieldSpec, FieldInput)> {
         kind.fields()
             .iter()
             .map(|spec| {
-                let value = draft.values.get(spec.key).cloned().unwrap_or_default();
+                let value = if spec.secret && spec.multiline && !view_password {
+                    String::new()
+                } else {
+                    draft.values.get(spec.key).cloned().unwrap_or_default()
+                };
                 let input = if spec.multiline {
                     FieldInput::Multi(cx.new(|cx| {
                         TextareaState::new(window, cx).auto_grow(2, 10).placeholder(spec.label).default_value(value)
@@ -264,23 +284,34 @@ impl ItemForm {
     }
 
     fn watch_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(input) = self.line_input("password").cloned() {
-            let sub = cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, _, cx| {
+        self.password_sub = self.line_input("password").cloned().map(|input| {
+            cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, _, cx| {
                 if let InputEvent::Change = ev {
                     this.update_strength(cx);
                 }
-            });
-            self._subscriptions.push(sub);
-        }
+            })
+        });
         self.update_strength(cx);
     }
 
     fn update_strength(&mut self, cx: &mut Context<Self>) {
         let value = |key: &str| self.line_input(key).map(|s| s.read(cx).value().to_string()).unwrap_or_default();
         let (password, username) = (value("password"), value("username"));
+        if password.is_empty() {
+            self.strength_task = None;
+            self.strength = None;
+            cx.notify();
+            return;
+        }
         let name = self.name.read(cx).value().to_string();
-        self.strength = health::strength(&password, &[&username, &name]);
-        cx.notify();
+        let compute = cx.background_spawn(async move { health::strength(&password, &[&username, &name]) });
+        self.strength_task = Some(cx.spawn(async move |this, cx| {
+            let strength = compute.await;
+            let _ = this.update(cx, |this, cx| {
+                this.strength = strength;
+                cx.notify();
+            });
+        }));
     }
 
     fn push_uri(&mut self, value: &str, match_type: Option<u8>, window: &mut Window, cx: &mut Context<Self>) {
@@ -308,6 +339,12 @@ impl ItemForm {
         draft.folder_id = self.folder.read(cx).selected_value().filter(|id| !id.is_empty()).cloned();
         draft.values.clear();
         for (spec, input) in &self.fields {
+            if spec.secret && spec.multiline && !self.view_password {
+                if let Some(existing) = self.base.values.get(spec.key) {
+                    draft.values.insert(spec.key.to_string(), existing.clone());
+                }
+                continue;
+            }
             let v = input.value(cx);
             if !v.is_empty() {
                 draft.values.insert(spec.key.to_string(), v);
@@ -444,7 +481,7 @@ impl ItemForm {
         draft.kind = kind;
         fill_ssh_key(&mut draft);
         self.base.kind = kind;
-        self.fields = Self::build_fields(kind, &draft, window, cx);
+        self.fields = Self::build_fields(kind, &draft, self.view_password, window, cx);
         self.watch_password(window, cx);
         if kind == ItemKind::Login && self.uris.is_empty() {
             self.push_uri("", None, window, cx);
@@ -499,7 +536,21 @@ impl ItemForm {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match input {
-            FieldInput::Multi(s) => Textarea::new(s).bordered(false).into_any_element(),
+            FieldInput::Multi(s) => {
+                if spec.secret && !self.view_password {
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().secondary)
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Hidden by organization policy")
+                        .into_any_element()
+                } else {
+                    Textarea::new(s).bordered(false).into_any_element()
+                }
+            }
             FieldInput::Line(s) => {
                 let mut el = field(s, cx).aria_label(spec.label);
                 if with_icon {
@@ -511,7 +562,7 @@ impl ItemForm {
                     };
                     el = el.prefix(field_icon(ico, cx));
                 }
-                if spec.secret {
+                if spec.secret && self.view_password {
                     el = el.mask_toggle();
                 }
                 if spec.key == "password" {
@@ -616,7 +667,11 @@ impl ItemForm {
                                         .xsmall()
                                         .icon(icon(if hidden { Ico::EyeOff } else { Ico::Eye }))
                                         .tooltip(if hidden { "Hidden field" } else { "Visible field" })
-                                        .disabled(linked || row.kind == CustomFieldKind::Boolean)
+                                        .disabled(
+                                            linked
+                                                || row.kind == CustomFieldKind::Boolean
+                                                || (hidden && !self.view_password),
+                                        )
                                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                             if let Some(row) = this.custom.iter_mut().find(|r| r.id == id) {
                                                 row.kind = if row.kind == CustomFieldKind::Hidden {

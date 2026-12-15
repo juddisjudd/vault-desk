@@ -104,7 +104,7 @@ impl VaultView {
                 return;
             }
             let only = self.marked.pop();
-            self.marked.clear();
+            self.clear_marks(cx);
             self.select(only.or(Some(id)), cx);
             return;
         }
@@ -122,7 +122,7 @@ impl VaultView {
         cx.notify();
     }
 
-    fn clear_marks(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn clear_marks(&mut self, cx: &mut Context<Self>) {
         self.marked.clear();
         self.bulk_folder = None;
         cx.notify();
@@ -156,10 +156,8 @@ impl VaultView {
                 cx.new(|cx| AssignPanel::moving(ids, &owners, collections, window, cx))
             }
         };
-        self._subscriptions.push(cx.subscribe_in(
-            &panel,
-            window,
-            |this: &mut Self, panel, ev: &AssignEvent, window, cx| match ev {
+        self.assign_sub =
+            Some(cx.subscribe_in(&panel, window, |this: &mut Self, panel, ev: &AssignEvent, window, cx| match ev {
                 AssignEvent::Cancel => {
                     this.assign = None;
                     cx.notify();
@@ -167,8 +165,7 @@ impl VaultView {
                 AssignEvent::Save { org_id, collection_ids } => {
                     this.save_assign(panel.clone(), org_id.clone(), collection_ids.clone(), window, cx)
                 }
-            },
-        ));
+            }));
         self.editor = None;
         self.assign = Some(panel);
         cx.notify();
@@ -217,7 +214,9 @@ impl VaultView {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(response) => {
-                    this.assign = None;
+                    if this.assign.as_ref() == Some(&panel) {
+                        this.assign = None;
+                    }
                     this.clear_marks(cx);
                     match response {
                         Some(raw) if raw.get("cipher").is_some() || raw.get("unavailable").is_some() => {

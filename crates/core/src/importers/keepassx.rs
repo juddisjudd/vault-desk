@@ -8,7 +8,8 @@ pub(crate) fn matches(table: &Table) -> bool {
 pub(crate) fn parse(table: &Table) -> ImportBundle {
     let mut out = table.builder("KeePassXC");
     for row in table.rows() {
-        if row.get("title").trim().is_empty() {
+        let blank = ["title", "username", "password", "url", "notes"].iter().all(|k| row.get(k).trim().is_empty());
+        if blank {
             out.skip();
             continue;
         }

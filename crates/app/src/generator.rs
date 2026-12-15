@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -56,6 +58,8 @@ pub struct GeneratorPanel {
     domain: Entity<InputState>,
     value: Option<String>,
     strength: Option<Strength>,
+    strength_task: Option<Task<()>>,
+    save_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -94,10 +98,10 @@ impl GeneratorPanel {
             cx.subscribe_in(
                 &separator,
                 window,
-                on_change(|this, v, cx| this.update_passphrase(|o| o.separator = v, cx)),
+                on_change(|this, v, cx| this.update_passphrase_text(|o| o.separator = v, cx)),
             ),
-            cx.subscribe_in(&email, window, on_change(|this, v, cx| this.update_username(|o| o.email = v, cx))),
-            cx.subscribe_in(&domain, window, on_change(|this, v, cx| this.update_username(|o| o.domain = v, cx))),
+            cx.subscribe_in(&email, window, on_change(|this, v, cx| this.update_username_text(|o| o.email = v, cx))),
+            cx.subscribe_in(&domain, window, on_change(|this, v, cx| this.update_username_text(|o| o.domain = v, cx))),
         ];
         let policy = state::policies(cx).generator.clone().unwrap_or_default();
         let mode = match policy.kind(settings.password_kind) {
@@ -116,6 +120,8 @@ impl GeneratorPanel {
             domain,
             value: None,
             strength: None,
+            strength_task: None,
+            save_task: None,
             _subscriptions: subscriptions,
         };
         panel.regenerate(cx);
@@ -137,13 +143,41 @@ impl GeneratorPanel {
 
     fn update_password(&mut self, f: impl FnOnce(&mut PasswordOptions), cx: &mut Context<Self>) {
         f(&mut self.password);
-        let enabled = [self.password.uppercase, self.password.lowercase, self.password.digits, self.password.symbols];
+        let effective = self.policy.password(&self.password);
+        let enabled = [effective.uppercase, effective.lowercase, effective.digits, effective.symbols];
         if !enabled.iter().any(|on| *on) {
             self.password.lowercase = true;
         }
         self.password.length = self.password.length.clamp(MIN_LENGTH, MAX_LENGTH);
         let options = self.password;
         state::update_settings(cx, |s| s.generator = options);
+        self.regenerate(cx);
+    }
+
+    fn queue_save_settings(&mut self, cx: &mut Context<Self>) {
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            let _ = this.update(cx, |this, cx| {
+                let passphrase = this.passphrase.clone();
+                let username = this.username.clone();
+                state::update_settings(cx, |s| {
+                    s.passphrase = passphrase;
+                    s.username_generator = username;
+                });
+            });
+        }));
+    }
+
+    fn update_passphrase_text(&mut self, f: impl FnOnce(&mut PassphraseOptions), cx: &mut Context<Self>) {
+        f(&mut self.passphrase);
+        self.passphrase.words = self.passphrase.words.clamp(MIN_WORDS, MAX_WORDS);
+        self.queue_save_settings(cx);
+        self.regenerate(cx);
+    }
+
+    fn update_username_text(&mut self, f: impl FnOnce(&mut UsernameOptions), cx: &mut Context<Self>) {
+        f(&mut self.username);
+        self.queue_save_settings(cx);
         self.regenerate(cx);
     }
 
@@ -175,10 +209,22 @@ impl GeneratorPanel {
             Mode::Passphrase => Some(generate_passphrase(&self.policy.passphrase(&self.passphrase))),
             Mode::Username => generate_username(&self.username, &self.account_email),
         };
-        self.strength = match self.mode {
-            Mode::Username => None,
-            _ => self.value.as_deref().and_then(|v| health::strength(v, &[])),
-        };
+        if self.mode == Mode::Username {
+            self.strength_task = None;
+            self.strength = None;
+        } else if let Some(value) = self.value.clone() {
+            let compute = cx.background_spawn(async move { health::strength(&value, &[]) });
+            self.strength_task = Some(cx.spawn(async move |this, cx| {
+                let strength = compute.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.strength = strength;
+                    cx.notify();
+                });
+            }));
+        } else {
+            self.strength_task = None;
+            self.strength = None;
+        }
         cx.notify();
     }
 

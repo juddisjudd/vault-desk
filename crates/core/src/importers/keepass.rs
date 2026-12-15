@@ -26,23 +26,66 @@ pub(crate) fn parse(xml: &str) -> Result<ImportBundle> {
     let bin_enabled = text(meta.and_then(|m| child(m, "RecycleBinEnabled"))).eq_ignore_ascii_case("true");
     let bin = if bin_enabled { text(meta.and_then(|m| child(m, "RecycleBinUUID"))) } else { "" };
     let mut out = Builder::new("KeePass");
-    walk(top, "", bin, &mut out);
+    walk(top, bin, &mut out);
     Ok(out.finish())
 }
 
-fn walk(group: Node, path: &str, bin: &str, out: &mut Builder) {
-    for entry in group.children().filter(|c| c.has_tag_name("Entry")) {
-        entry_to_item(entry, path, out);
-    }
-    for sub in group.children().filter(|c| c.has_tag_name("Group")) {
-        if !bin.is_empty() && text(child(sub, "UUID")) == bin {
-            continue;
+fn walk(root_group: Node, bin: &str, out: &mut Builder) {
+    let mut stack = vec![(root_group, String::new())];
+    while let Some((group, path)) = stack.pop() {
+        for entry in group.children().filter(|c| c.has_tag_name("Entry")) {
+            entry_to_item(entry, &path, out);
         }
-        let name = text(child(sub, "Name")).trim().replace(['/', '\\'], "-");
-        let name = if name.is_empty() { "-".to_string() } else { name };
-        let sub_path = if path.is_empty() { name } else { format!("{path}/{name}") };
-        walk(sub, &sub_path, bin, out);
+        let mut subs = Vec::new();
+        for sub in group.children().filter(|c| c.has_tag_name("Group")) {
+            if !bin.is_empty() && text(child(sub, "UUID")) == bin {
+                continue;
+            }
+            let name = text(child(sub, "Name")).trim().replace(['/', '\\'], "-");
+            let name = if name.is_empty() { "-".to_string() } else { name };
+            let sub_path = if path.is_empty() { name } else { format!("{path}/{name}") };
+            subs.push((sub, sub_path));
+        }
+        for sub in subs.into_iter().rev() {
+            stack.push(sub);
+        }
     }
+}
+
+fn parse_keeotp(value: &str) -> String {
+    let trimmed = value.trim();
+    if !trimmed.starts_with("key=") && !trimmed.contains("&key=") {
+        return trimmed.to_string();
+    }
+    let mut secret = None;
+    let mut step = None;
+    let mut size = None;
+    let mut algo = None;
+    for pair in trimmed.split('&') {
+        let Some((k, v)) = pair.split_once('=') else { continue };
+        match k.to_ascii_lowercase().as_str() {
+            "key" => secret = Some(v),
+            "step" => step = Some(v),
+            "size" => size = Some(v),
+            "otphashmode" => algo = Some(v.to_ascii_uppercase()),
+            _ => {}
+        }
+    }
+    let Some(secret) = secret.filter(|s| !s.is_empty()) else { return trimmed.to_string() };
+    if step.is_none() && size.is_none() && algo.is_none() {
+        return secret.to_string();
+    }
+    let mut uri = format!("otpauth://totp/?secret={secret}");
+    if let Some(step) = step {
+        uri.push_str(&format!("&period={step}"));
+    }
+    if let Some(size) = size {
+        uri.push_str(&format!("&digits={size}"));
+    }
+    if let Some(algo) = algo {
+        uri.push_str(&format!("&algorithm={algo}"));
+    }
+    uri
 }
 
 fn entry_to_item(entry: Node, folder: &str, out: &mut Builder) {
@@ -59,7 +102,7 @@ fn entry_to_item(entry: Node, folder: &str, out: &mut Builder) {
             "Password" => set(&mut d, "password", value),
             "URL" => add_uri(&mut d, value),
             "Notes" => add_note(&mut d, value),
-            "otp" => set(&mut d, "totp", value.trim().strip_prefix("key=").unwrap_or(value)),
+            "otp" => set(&mut d, "totp", parse_keeotp(value)),
             "TimeOtp-Secret-Base32" | "TOTP Seed" => set(&mut d, "totp", value),
             "KP2A_URL" => add_uri(&mut d, value),
             _ if key.starts_with("KP2A_URL_") => add_uri(&mut d, value),

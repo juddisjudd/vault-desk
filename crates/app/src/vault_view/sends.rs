@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{ButtonVariant, ButtonVariants};
@@ -36,10 +37,6 @@ fn status_line(send: &SendItem, now: Timestamp) -> (SharedString, bool) {
 }
 
 impl VaultView {
-    pub(super) fn visible_sends(&self) -> Vec<&SendItem> {
-        self.session.vault.sends.iter().filter(|s| s.matches(&self.query)).collect()
-    }
-
     fn send_link(&self, send: &SendItem) -> String {
         send.link(&self.session.account.server_url)
     }
@@ -65,7 +62,7 @@ impl VaultView {
         }
         let existing = id.as_deref().and_then(|id| self.session.vault.send(id)).cloned();
         let form = cx.new(|cx| SendForm::new(kind, existing.as_ref(), window, cx));
-        self._subscriptions.push(cx.subscribe_in(
+        self.send_editor_sub = Some(cx.subscribe_in(
             &form,
             window,
             move |this: &mut Self, form, ev: &SendFormEvent, window, cx| match ev {
@@ -123,7 +120,10 @@ impl VaultView {
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(raw) => {
                     let saved = this.session.vault.upsert_raw_send(raw);
-                    this.select_send(saved, cx);
+                    this.refresh_visible(cx);
+                    if this.send_editor.as_ref() == Some(&form) {
+                        this.select_send(saved, cx);
+                    }
                     this.persist(false, cx);
                     let message = if is_new { "Send created. Copy its link to share it." } else { "Changes saved." };
                     window.push_notification(Notification::success(message).autohide(true), cx);
@@ -204,11 +204,81 @@ impl VaultView {
         });
     }
 
-    pub(super) fn render_send_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_send_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
         let now = Timestamp::now();
-        let sends: Vec<SendItem> = self.visible_sends().into_iter().cloned().collect();
-        let body: AnyElement = if sends.is_empty() {
+        range
+            .filter_map(|ix| {
+                let send = self.session.vault.sends.get(*self.visible_sends.get(ix)?)?;
+                let active = self.send_selected.as_deref() == Some(send.id.as_str());
+                let (status, warn) = status_line(send, now);
+                let id = send.id.clone();
+                Some(
+                    div()
+                        .w_full()
+                        .px_2()
+                        .child(
+                            selectable(h_flex().id(SharedString::from(format!("send-row-{}", send.id))), active, cx)
+                                .w_full()
+                                .h(px(ROW_H))
+                                .px_2()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .size(px(32.))
+                                        .flex_none()
+                                        .rounded(px(8.))
+                                        .bg(if active { theme.primary.opacity(0.18) } else { theme.secondary })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(send_icon(send.kind)).size(px(16.)).text_color(if active {
+                                            theme.primary
+                                        } else {
+                                            theme.muted_foreground
+                                        })),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div().text_sm().font_medium().truncate().child(send.name.clone()),
+                                                )
+                                                .when(send.has_password, |el| {
+                                                    el.child(
+                                                        icon(Ico::Lock)
+                                                            .size(px(11.))
+                                                            .text_color(theme.muted_foreground),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .truncate()
+                                                .text_color(if warn { theme.warning } else { theme.muted_foreground })
+                                                .child(status),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.select_send(Some(id.clone()), cx)
+                                })),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn render_send_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let count = self.visible_sends.len();
+        let body: AnyElement = if count == 0 {
             let message: SharedString = if self.query.is_empty() {
                 "No Sends yet. A Send shares text or a file through a link that stops working when you choose.".into()
             } else {
@@ -236,58 +306,14 @@ impl VaultView {
                 })
                 .into_any_element()
         } else {
-            let rows = sends.iter().map(|send| {
-                let active = self.send_selected.as_deref() == Some(send.id.as_str());
-                let (status, warn) = status_line(send, now);
-                let id = send.id.clone();
-                div().w_full().px_2().child(
-                    selectable(h_flex().id(SharedString::from(format!("send-row-{}", send.id))), active, cx)
-                        .w_full()
-                        .h(px(ROW_H))
-                        .px_2()
-                        .gap_3()
-                        .child(
-                            div()
-                                .size(px(32.))
-                                .flex_none()
-                                .rounded(px(8.))
-                                .bg(if active { theme.primary.opacity(0.18) } else { theme.secondary })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon(send_icon(send.kind)).size(px(16.)).text_color(if active {
-                                    theme.primary
-                                } else {
-                                    theme.muted_foreground
-                                })),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .child(div().text_sm().font_medium().truncate().child(send.name.clone()))
-                                        .when(send.has_password, |el| {
-                                            el.child(icon(Ico::Lock).size(px(11.)).text_color(theme.muted_foreground))
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .truncate()
-                                        .text_color(if warn { theme.warning } else { theme.muted_foreground })
-                                        .child(status),
-                                ),
-                        )
-                        .on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| this.select_send(Some(id.clone()), cx)),
-                        ),
-                )
-            });
-            div().id("send-list").flex_1().overflow_y_scroll().child(v_flex().children(rows)).into_any_element()
+            uniform_list(
+                "send-list",
+                count,
+                cx.processor(|this, range: Range<usize>, _window, cx| this.render_send_rows(range, cx)),
+            )
+            .track_scroll(&self.send_list_scroll)
+            .flex_1()
+            .into_any_element()
         };
 
         v_flex()

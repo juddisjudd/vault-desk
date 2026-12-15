@@ -181,6 +181,7 @@ pub fn session() -> Session {
         protected_user_key,
         last_sync: Some(jiff::Timestamp::now().to_string()),
         pin: None,
+        pin_failures: 0,
     };
     let api = ApiClient::new(&account.server_url, Vec::new(), DeviceInfo::for_this_platform("demo".into()))
         .expect("demo api");
