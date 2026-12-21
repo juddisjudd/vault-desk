@@ -240,6 +240,7 @@ cargo run -p vault-desk
 | `cargo run -p vault-desk -- --demo` | Opens a sample vault with no server (debug builds only) |
 | `cargo test -p vault-desk-core` | Runs the core tests, including the official Bitwarden test vectors |
 | `pwsh scripts/build-installer.ps1` | Builds the release app and the installer into `dist/`. Needs [Inno Setup 6](https://jrsoftware.org/isinfo.php): `winget install JRSoftware.InnoSetup` |
+| `scripts/build-macos-app.sh` | On a Mac, builds the release app into `dist/VaultDesk.app`. The app is signed ad hoc, not notarized |
 
 | Folder | Contents |
 | --- | --- |
