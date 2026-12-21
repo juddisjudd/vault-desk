@@ -1,21 +1,33 @@
 # Security Policy
 
-## Supported Versions
+## Reporting a vulnerability
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
+Do not open a public GitHub issue for security reports.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 5.1.x   | :white_check_mark: |
-| 5.0.x   | :x:                |
-| 4.0.x   | :white_check_mark: |
-| < 4.0   | :x:                |
+Use GitHub's private vulnerability reporting instead: go to the **Security** tab and click **Report a vulnerability**, or open [a new private security advisory](https://github.com/juddisjudd/vault-desk/security/advisories/new).
 
-## Reporting a Vulnerability
+Include enough detail to reproduce the issue:
 
-Use this section to tell people how to report a vulnerability.
+- The VaultDesk version and operating system
+- Steps to reproduce it, or a small proof of concept
+- What an attacker could read or do
 
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-declined, etc.
+## Supported versions
+
+VaultDesk is pre-1.0. Only the latest release receives security fixes.
+
+## Disclosure process
+
+1. I will confirm receipt of your report through the private advisory.
+2. Once confirmed, I will work on a fix in a private branch.
+3. I will publish a release with the fix before making the advisory public.
+4. Let me know if you want credit in the advisory and release notes.
+
+## Scope
+
+Security reports cover VaultDesk itself: encryption, key handling, credential storage, memory wiping, local IPC (SSH agent, passkeys, single instance), autotype, and the updater.
+
+These are outside scope:
+
+- Attackers who already have administrator access to the machine (see the security defaults in [README.md](README.md))
+- Server-side vulnerabilities in Vaultwarden or Bitwarden (report those to the respective upstream project)
