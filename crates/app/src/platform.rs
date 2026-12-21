@@ -549,6 +549,11 @@ pub use imp::*;
 pub const TRAY_SUPPORTED: bool = cfg!(windows);
 pub const NATIVE_HOOKS: bool = cfg!(windows);
 
+// "G" reads as "⌘G" on macOS and as "Ctrl+G" elsewhere.
+pub fn shortcut(key: &str) -> String {
+    if cfg!(target_os = "macos") { format!("⌘{key}") } else { format!("Ctrl+{key}") }
+}
+
 pub fn open_folder(path: &std::path::Path, cx: &App) {
     cx.open_with_system(path);
 }

@@ -2148,7 +2148,7 @@ impl VaultView {
                             .ghost()
                             .small()
                             .icon(icon(Ico::WandSparkles))
-                            .tooltip("Generator (Ctrl+G)")
+                            .tooltip(format!("Generator ({})", crate::platform::shortcut("G")))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_generator(window, cx))),
                     )
                     .child(
@@ -2186,7 +2186,7 @@ impl VaultView {
                             .ghost()
                             .small()
                             .icon(icon(Ico::Lock))
-                            .tooltip("Lock (Ctrl+L)")
+                            .tooltip(format!("Lock ({})", crate::platform::shortcut("L")))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.lock(window, cx))),
                     ),
             )
@@ -2252,14 +2252,20 @@ impl VaultView {
                             field(&self.search, cx)
                                 .aria_label("Search")
                                 .prefix(field_icon(Ico::Search, cx))
-                                .when(self.query.is_empty(), |f| f.suffix(keycap("Ctrl F", cx)))
+                                .when(self.query.is_empty(), |f| {
+                                    f.suffix(keycap(if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl F" }, cx))
+                                })
                                 .cleanable(true),
                         ),
                     )
                     .child(
-                        btn("new").primary().icon(icon(Ico::Plus)).tooltip("New item (Ctrl+N)").on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| this.new_item(&NewItem, window, cx)),
-                        ),
+                        btn("new")
+                            .primary()
+                            .icon(icon(Ico::Plus))
+                            .tooltip(format!("New item ({})", crate::platform::shortcut("N")))
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| this.new_item(&NewItem, window, cx)),
+                            ),
                     ),
             )
             .child(body)
@@ -2366,9 +2372,9 @@ impl VaultView {
         let (reveal_id, copy_id, leak_id) = (item.id.clone(), item.id.clone(), item.id.clone());
         let (reveal_key, copy_label, copy_value_owned) = (key.clone(), label.to_string(), value.clone());
         let shortcut = match (item.kind, key.as_str()) {
-            (_, "username") => " (Ctrl+U)",
-            (ItemKind::Login, "password") => " (Ctrl+P)",
-            _ => "",
+            (_, "username") => format!(" ({})", crate::platform::shortcut("U")),
+            (ItemKind::Login, "password") => format!(" ({})", crate::platform::shortcut("P")),
+            _ => String::new(),
         };
         let leak_checkable = item.kind == ItemKind::Login && key == "password" && item.view_password;
         let checking = self.leak_check.as_deref() == Some(item.id.as_str());
@@ -2497,7 +2503,7 @@ impl VaultView {
                         .ghost()
                         .xsmall()
                         .icon(icon(Ico::Copy))
-                        .tooltip("Copy verification code (Ctrl+T)")
+                        .tooltip(format!("Copy verification code ({})", crate::platform::shortcut("T")))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.guarded(&copy_id, Guarded::CopyTotp, window, cx)
                         })),
@@ -2534,7 +2540,7 @@ impl VaultView {
                             .ghost()
                             .xsmall()
                             .icon(icon(Ico::Copy))
-                            .tooltip("Copy verification code (Ctrl+T)")
+                            .tooltip(format!("Copy verification code ({})", crate::platform::shortcut("T")))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.guarded(&copy_id, Guarded::CopyTotp, window, cx)
                             })),

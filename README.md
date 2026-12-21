@@ -86,6 +86,8 @@ Shortcuts:
 | F5 | Sync |
 | Ctrl+L | Lock |
 
+On macOS, use Cmd in place of Ctrl.
+
 On Windows, VaultDesk can also sit in the system tray. Turn on **Close to tray**, **Start with Windows** and **Start in the tray** in Settings. Opening VaultDesk again brings the running window forward.
 
 ## Other ways to log in
