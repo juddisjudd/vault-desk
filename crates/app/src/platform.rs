@@ -14,6 +14,9 @@ pub enum SystemEvent {
     Suspending(mpsc::SyncSender<()>),
 }
 
+#[cfg(not(windows))]
+mod unix;
+
 #[cfg(windows)]
 mod imp {
     use std::cell::RefCell;
@@ -489,6 +492,7 @@ mod imp {
 
     use gpui_kit::Window;
 
+    pub use super::unix::claim_single_instance;
     use super::{SystemEvent, TrayCommand};
 
     pub fn protect_process() -> Result<(), String> {
@@ -524,14 +528,6 @@ mod imp {
     }
     pub fn set_autostart(_: bool, _: bool) -> Result<(), String> {
         Err("not supported on this platform".into())
-    }
-    pub struct Instance;
-    pub fn claim_single_instance(
-        _: Option<&str>,
-        _: Option<String>,
-        _: mpsc::Sender<Option<String>>,
-    ) -> Option<Instance> {
-        Some(Instance)
     }
     pub struct Tray;
     impl Tray {

@@ -181,6 +181,9 @@ impl AppView {
             match command {
                 TrayCommand::Show => {
                     platform::show_window(window);
+                    // On macOS a window raised by an app that is not in front drops behind again.
+                    #[cfg(target_os = "macos")]
+                    cx.activate(true);
                     self.touch();
                 }
                 TrayCommand::Lock => self.lock_all(window, cx),
