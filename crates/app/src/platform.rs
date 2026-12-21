@@ -14,6 +14,8 @@ pub enum SystemEvent {
     Suspending(mpsc::SyncSender<()>),
 }
 
+#[cfg(target_os = "macos")]
+pub mod macos;
 #[cfg(not(windows))]
 mod unix;
 

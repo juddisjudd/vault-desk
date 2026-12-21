@@ -100,7 +100,7 @@ On Windows, VaultDesk can also sit in the system tray. Turn on **Close to tray**
 
 **More than one account.** Click your email at the top of the sidebar, then click **Add account**. You can add up to 5 accounts, on the same server or on different servers. Pick an account in the same menu to switch to it. The menu shows which accounts are unlocked. An account you switch away from stays unlocked until the auto-lock time passes, Windows locks, or you click **Lock all** in the same menu. The lock button and Ctrl+L lock only the account you are looking at. The SSH agent and Autotype use the account you are looking at. Each account keeps its own PIN, Windows Hello and Cloudflare settings. Logging out removes only that account.
 
-**Duo.** VaultDesk opens Duo in your browser. When you approve the login, Duo opens a `bitwarden://` link, and VaultDesk continues by itself. If the Bitwarden desktop app is installed, that link opens Bitwarden instead. In that case, copy the address of the last browser page and paste it into VaultDesk. VaultDesk only supports the Duo Universal Prompt.
+**Duo.** VaultDesk opens Duo in your browser. When you approve the login, Duo opens a `bitwarden://` link, and VaultDesk continues by itself. If the Bitwarden desktop app is installed, that link opens Bitwarden instead. In that case, copy the address of the last browser page and paste it into VaultDesk. On macOS, VaultDesk never takes the `bitwarden://` link, so always paste the address there. VaultDesk only supports the Duo Universal Prompt.
 
 ## Servers behind Cloudflare Access
 
