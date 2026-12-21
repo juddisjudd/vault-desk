@@ -187,3 +187,5 @@ mod imp {
 }
 
 pub use imp::*;
+
+pub const SUPPORTED: bool = cfg!(windows);
