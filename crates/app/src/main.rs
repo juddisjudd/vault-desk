@@ -1,4 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Features that are still Windows-only leave their shared types unused elsewhere.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 mod accounts;
 mod app;
@@ -15,6 +17,7 @@ mod item_form;
 mod live_sync;
 mod login;
 mod passkey_pipe;
+#[cfg(windows)]
 mod pipe_server;
 mod platform;
 mod quick_unlock;

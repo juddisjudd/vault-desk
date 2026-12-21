@@ -500,6 +500,9 @@ mod imp {
     pub fn process_name(_: u32) -> String {
         String::new()
     }
+    pub fn user_sid() -> Option<String> {
+        None
+    }
     pub fn window_handle(_: &Window) -> Option<isize> {
         None
     }
