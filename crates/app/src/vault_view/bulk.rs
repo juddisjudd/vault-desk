@@ -460,9 +460,10 @@ impl VaultView {
             );
             body = body.child(v_flex().gap_2().child(section("Actions")).child(actions));
         }
-        body = body.child(
-            div().text_xs().text_color(muted).child("Ctrl+click adds or removes an item. Shift+click selects a range."),
-        );
+        body = body.child(div().text_xs().text_color(muted).child(format!(
+            "{} adds or removes an item. Shift+click selects a range.",
+            crate::platform::shortcut("click")
+        )));
 
         v_flex()
             .size_full()

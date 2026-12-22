@@ -339,7 +339,7 @@ impl VaultView {
                         btn("new-send")
                             .primary()
                             .icon(icon(Ico::Plus))
-                            .tooltip("New Send (Ctrl+N)")
+                            .tooltip(format!("New Send ({})", crate::platform::shortcut("N")))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.new_send(window, cx))),
                     ),
             )
