@@ -14,6 +14,11 @@ pub enum SystemEvent {
     Suspending(mpsc::SyncSender<()>),
 }
 
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(not(windows))]
+mod unix;
+
 #[cfg(windows)]
 mod imp {
     use std::cell::RefCell;
@@ -489,6 +494,7 @@ mod imp {
 
     use gpui_kit::Window;
 
+    pub use super::unix::claim_single_instance;
     use super::{SystemEvent, TrayCommand};
 
     pub fn protect_process() -> Result<(), String> {
@@ -499,6 +505,9 @@ mod imp {
     }
     pub fn process_name(_: u32) -> String {
         String::new()
+    }
+    pub fn user_sid() -> Option<String> {
+        None
     }
     pub fn window_handle(_: &Window) -> Option<isize> {
         None
@@ -522,14 +531,6 @@ mod imp {
     pub fn set_autostart(_: bool, _: bool) -> Result<(), String> {
         Err("not supported on this platform".into())
     }
-    pub struct Instance;
-    pub fn claim_single_instance(
-        _: Option<&str>,
-        _: Option<String>,
-        _: mpsc::Sender<Option<String>>,
-    ) -> Option<Instance> {
-        Some(Instance)
-    }
     pub struct Tray;
     impl Tray {
         pub fn new() -> Result<Self, String> {
@@ -545,6 +546,11 @@ pub use imp::*;
 
 pub const TRAY_SUPPORTED: bool = cfg!(windows);
 pub const NATIVE_HOOKS: bool = cfg!(windows);
+
+// "G" reads as "⌘G" on macOS and as "Ctrl+G" elsewhere.
+pub fn shortcut(key: &str) -> String {
+    if cfg!(target_os = "macos") { format!("⌘{key}") } else { format!("Ctrl+{key}") }
+}
 
 pub fn open_folder(path: &std::path::Path, cx: &App) {
     cx.open_with_system(path);

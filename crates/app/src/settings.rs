@@ -878,18 +878,17 @@ impl Section {
         if platform::TRAY_SUPPORTED {
             all.push(Section::General);
         }
-        all.extend([
-            Section::Security,
-            Section::Appearance,
-            Section::Transfer,
-            Section::Passkeys,
-            Section::SshAgent,
-            Section::Autotype,
-            Section::Connection,
-            Section::Account,
-            Section::Devices,
-            Section::About,
-        ]);
+        all.extend([Section::Security, Section::Appearance, Section::Transfer]);
+        if crate::passkey_pipe::SUPPORTED {
+            all.push(Section::Passkeys);
+        }
+        if crate::ssh_agent::SUPPORTED {
+            all.push(Section::SshAgent);
+        }
+        if crate::autotype::SUPPORTED {
+            all.push(Section::Autotype);
+        }
+        all.extend([Section::Connection, Section::Account, Section::Devices, Section::About]);
         all
     }
 

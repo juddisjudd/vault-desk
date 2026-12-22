@@ -157,22 +157,5 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
-mod imp {
-    use std::fs::File;
-
-    use super::StartError;
-
-    pub struct Server;
-
-    pub fn start<F>(_: &str, _: F) -> Result<Server, StartError>
-    where
-        F: Fn(File) + Clone + Send + 'static,
-    {
-        Err(StartError::Windows(0))
-    }
-}
-
-#[cfg(windows)]
 pub(crate) use imp::user_only_descriptor;
 pub use imp::{Server, start};

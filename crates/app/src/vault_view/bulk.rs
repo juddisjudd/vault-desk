@@ -86,7 +86,7 @@ impl VaultView {
                 return;
             }
         }
-        if modifiers.control {
+        if modifiers.secondary(cx) {
             if self.marked.is_empty()
                 && let Some(current) = self.selected.clone()
             {

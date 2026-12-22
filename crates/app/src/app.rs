@@ -25,17 +25,31 @@ gpui_kit::actions!(
     [LockVault, FocusSearch, NewItem, SyncNow, CopyUsername, CopyPassword, CopyTotp, OpenGenerator]
 );
 
+// Shortcuts use Cmd on macOS and Ctrl elsewhere.
+#[cfg(target_os = "macos")]
+macro_rules! key {
+    ($key:literal) => {
+        concat!("cmd-", $key)
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! key {
+    ($key:literal) => {
+        concat!("ctrl-", $key)
+    };
+}
+
 pub fn init(cx: &mut App) {
     crate::settings::init(cx);
     cx.bind_keys([
-        KeyBinding::new("ctrl-l", LockVault, None),
-        KeyBinding::new("ctrl-f", FocusSearch, Some("VaultView")),
-        KeyBinding::new("ctrl-n", NewItem, Some("VaultView")),
+        KeyBinding::new(key!("l"), LockVault, None),
+        KeyBinding::new(key!("f"), FocusSearch, Some("VaultView")),
+        KeyBinding::new(key!("n"), NewItem, Some("VaultView")),
         KeyBinding::new("f5", SyncNow, Some("VaultView")),
-        KeyBinding::new("ctrl-u", CopyUsername, Some("VaultView")),
-        KeyBinding::new("ctrl-p", CopyPassword, Some("VaultView")),
-        KeyBinding::new("ctrl-t", CopyTotp, Some("VaultView")),
-        KeyBinding::new("ctrl-g", OpenGenerator, Some("VaultView")),
+        KeyBinding::new(key!("u"), CopyUsername, Some("VaultView")),
+        KeyBinding::new(key!("p"), CopyPassword, Some("VaultView")),
+        KeyBinding::new(key!("t"), CopyTotp, Some("VaultView")),
+        KeyBinding::new(key!("g"), OpenGenerator, Some("VaultView")),
     ]);
 }
 
@@ -167,6 +181,9 @@ impl AppView {
             match command {
                 TrayCommand::Show => {
                     platform::show_window(window);
+                    // On macOS a window raised by an app that is not in front drops behind again.
+                    #[cfg(target_os = "macos")]
+                    cx.activate(true);
                     self.touch();
                 }
                 TrayCommand::Lock => self.lock_all(window, cx),

@@ -138,6 +138,8 @@ mod imp {
 
 pub use imp::*;
 
+pub const SUPPORTED: bool = cfg!(windows);
+
 #[cfg(all(test, windows))]
 mod tests {
     use std::path::Path;

@@ -413,6 +413,23 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    // Writes to the real credential store of the user who runs it, so it only runs on request.
+    #[test]
+    #[ignore]
+    fn secrets_roundtrip_through_the_system_credential_store() {
+        let dir = std::env::temp_dir().join(format!("vaultdesk-test-{}", uuid::Uuid::new_v4()));
+        let mut store = Store::open(dir.clone()).unwrap();
+        store.service = format!("VaultDesk-test-{}", uuid::Uuid::new_v4());
+        assert_eq!(store.get_secret("token").unwrap(), None);
+        store.set_secret("token", "first").unwrap();
+        store.set_secret("token", "second").unwrap();
+        assert_eq!(store.get_secret("token").unwrap().as_deref(), Some("second"));
+        store.delete_secret("token").unwrap();
+        assert_eq!(store.get_secret("token").unwrap(), None);
+        store.delete_secret("token").unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn keeps_each_account_in_its_own_slot() {
         let dir = std::env::temp_dir().join(format!("vaultdesk-test-{}", uuid::Uuid::new_v4()));
