@@ -10,7 +10,7 @@ pub enum TrayCommand {
 
 pub enum SystemEvent {
     Locked,
-    // The sender is answered once the vault has locked, so Windows does not sleep with keys in memory.
+    // The sender is answered once the vault has locked, so the computer does not sleep with keys in memory.
     Suspending(mpsc::SyncSender<()>),
 }
 
@@ -490,12 +490,12 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use std::sync::mpsc;
-
     use gpui_kit::Window;
 
+    use super::TrayCommand;
+    #[cfg(target_os = "macos")]
+    pub use super::macos::watch_system_events;
     pub use super::unix::claim_single_instance;
-    use super::{SystemEvent, TrayCommand};
 
     pub fn protect_process() -> Result<(), String> {
         Ok(())
@@ -522,8 +522,9 @@ mod imp {
     }
     pub fn set_capture_protection(_: &Window, _: bool) {}
     pub fn set_always_on_top(_: &Window, _: bool) {}
-    pub fn watch_system_events() -> mpsc::Receiver<SystemEvent> {
-        mpsc::channel().1
+    #[cfg(not(target_os = "macos"))]
+    pub fn watch_system_events() -> std::sync::mpsc::Receiver<super::SystemEvent> {
+        std::sync::mpsc::channel().1
     }
     pub fn autostart_enabled() -> bool {
         false
@@ -546,6 +547,7 @@ pub use imp::*;
 
 pub const TRAY_SUPPORTED: bool = cfg!(windows);
 pub const NATIVE_HOOKS: bool = cfg!(windows);
+pub const SYSTEM_EVENTS: bool = cfg!(any(windows, target_os = "macos"));
 
 // "G" reads as "⌘G" on macOS and as "Ctrl+G" elsewhere.
 pub fn shortcut(key: &str) -> String {

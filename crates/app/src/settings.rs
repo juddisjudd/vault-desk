@@ -995,12 +995,17 @@ impl SettingsPage {
                     state::update_settings(cx, |s| s.clipboard_clear_seconds = v)
                 });
                 let mut rows = vec![row("Lock after inactivity", lock_detail, lock, cx)];
-                if platform::NATIVE_HOOKS {
+                if platform::SYSTEM_EVENTS {
                     let system =
                         Self::toggle("lock-with-system", settings.lock_with_system, false, cx, |_, v, _, cx| {
                             state::update_settings(cx, |s| s.lock_with_system = v)
                         });
-                    rows.push(row("Lock when Windows locks or sleeps", None, system, cx));
+                    let label = if cfg!(target_os = "macos") {
+                        "Lock when your Mac locks or sleeps"
+                    } else {
+                        "Lock when Windows locks or sleeps"
+                    };
+                    rows.push(row(label, None, system, cx));
                 }
                 let pin_blocked = policies.disable_pin_unlock && self.pin.is_none();
                 let pin = Self::toggle("pin-unlock", self.pin.is_some(), pin_blocked, cx, |this, on, window, cx| {

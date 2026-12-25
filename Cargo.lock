@@ -8621,6 +8621,7 @@ version = "0.8.2"
 dependencies = [
  "async-channel",
  "clipboard-win",
+ "core-foundation-sys",
  "dirs 7.0.0",
  "embed-resource",
  "env_logger",
