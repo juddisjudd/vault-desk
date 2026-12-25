@@ -69,7 +69,7 @@ Quick unlock:
 
 Security defaults:
 
-- The vault locks after 15 minutes without use, and when Windows locks or goes to sleep. Ctrl+L locks it right away.
+- The vault locks after 15 minutes without use, and when Windows or macOS locks or goes to sleep. Ctrl+L locks it right away.
 - Copied passwords are kept out of Windows clipboard history and cloud clipboard, and are cleared after 30 seconds.
 - VaultDesk is left out of screenshots, screen recordings and shared screens. Turn on **Allow screenshots and screen sharing** in Settings to change this.
 - Windows denies other programs running as you the right to read or change VaultDesk's memory, and the right to remove this protection. They can still see that VaultDesk runs and close it. This stops simple memory-reading tools. It does not stop programs running as administrator, or malware that uses other tricks.
